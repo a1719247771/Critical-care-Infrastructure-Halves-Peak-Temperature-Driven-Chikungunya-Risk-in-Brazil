@@ -1,0 +1,40 @@
+# ============================================================
+# Estimate incidence rate ratios (IRR) for high/low vulnerability cities using negative binomial regression
+# Control for population size (offset) to obtain standardized risk ratios
+# ============================================================
+
+library(MASS)
+
+# Prepare regression data (population data required)
+reg_data <- validation_data[!is.na(population) & population > 0]
+reg_data[, log_pop   := log(population)]
+reg_data[, cases_int := as.integer(round(total_new_cases))]
+
+# Use "Low vulnerability" as the reference group
+reg_data[, vuln_ref := relevel(vuln_group_3, ref = "Low vulnerability")]
+
+# Negative binomial regression: cases ~ vulnerability group + offset(log population)
+nb_model <- glm.nb(cases_int ~ vuln_ref + offset(log_pop), data = reg_data)
+summary(nb_model)
+
+# Extract IRR and 95% CI
+irr_table <- exp(cbind(
+  IRR    = coef(nb_model),
+  CI_low  = confint(nb_model)[, 1],
+  CI_high = confint(nb_model)[, 2]
+))
+print(round(irr_table, 3))
+
+# Extract IRRs for medium and high vulnerability separately
+cat("\n=== Incidence rate ratio (IRR) relative to low-vulnerability cities ===\n")
+cat("Medium vulnerability vs Low vulnerability: IRR =",
+    round(irr_table["vuln_refMedium vulnerability", "IRR"], 2),
+    "95%CI [",
+    round(irr_table["vuln_refMedium vulnerability", "CI_low"],  2), ",",
+    round(irr_table["vuln_refMedium vulnerability", "CI_high"], 2), "]\n")
+
+cat("High vulnerability vs Low vulnerability: IRR =",
+    round(irr_table["vuln_refHigh vulnerability", "IRR"], 2),
+    "95%CI [",
+    round(irr_table["vuln_refHigh vulnerability", "CI_low"],  2), ",",
+    round(irr_table["vuln_refHigh vulnerability", "CI_high"], 2), "]\n")

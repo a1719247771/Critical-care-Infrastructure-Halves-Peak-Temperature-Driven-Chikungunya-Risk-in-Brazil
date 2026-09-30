@@ -1,0 +1,725 @@
+library(fixest)
+library(data.table)
+library(ggplot2)
+library(dplyr)
+
+set.seed(20260623)
+
+
+# ============================================================================
+# Step 0a: REBUILD ACE grouping with fixed threshold 9.73
+#           (runs unconditionally -- guarantees correct data regardless of
+#            what was in the session from a previous run)
+# ============================================================================
+
+ace_cutoff <- 9.73
+
+cat(sprintf("\n=== Rebuilding ACE_binary with fixed threshold %.3f ===\n", ace_cutoff))
+
+data_clean[, ACE_binary := factor(
+  ifelse(ACE_density >= ace_cutoff, "High_ACE", "Low_ACE"),
+  levels = c("Low_ACE", "High_ACE")
+)]
+
+data_clean[, temp_low_ace     := ifelse(ACE_binary == "Low_ACE",  temperature_mean, 0)]
+data_clean[, temp_high_ace    := ifelse(ACE_binary == "High_ACE", temperature_mean, 0)]
+data_clean[, temp_sq_low_ace  := ifelse(ACE_binary == "Low_ACE",  temperature_sq,   0)]
+data_clean[, temp_sq_high_ace := ifelse(ACE_binary == "High_ACE", temperature_sq,   0)]
+
+cat(sprintf("  High ACE rows (ACE_density >= %.2f): %d\n",
+            ace_cutoff, sum(data_clean$ACE_binary == "High_ACE")))
+cat(sprintf("  Low  ACE rows (ACE_density <  %.2f): %d\n",
+            ace_cutoff, sum(data_clean$ACE_binary == "Low_ACE")))
+cat(sprintf("  Total rows in data_clean: %d\n", nrow(data_clean)))
+
+# Sanity check: High ACE should be substantially less than half
+pct_high <- 100 * sum(data_clean$ACE_binary == "High_ACE") / nrow(data_clean)
+if (pct_high > 45 && pct_high < 55) {
+  warning(sprintf(
+    "High ACE is %.1f%% of data -- this looks like a median split, not the 9.73 threshold.\n",
+    pct_high),
+    "Check that ACE_density values in data_clean are on the expected scale.")
+} else {
+  cat(sprintf("  [OK] High ACE = %.1f%% of data (expected ~28%% for threshold 9.73)\n", pct_high))
+}
+
+
+# ============================================================================
+# Step 0b: Refit Model 4 on the corrected data_clean
+#           (always refit -- ensures full_coefs / full_se match the
+#            9.73-threshold grouping used in every bootstrap replication)
+# ============================================================================
+
+cat("\n=== Refitting Model 4 on corrected data_clean (threshold 9.73) ===\n")
+
+model4_formula_main <- as.formula(
+  paste("cases ~", paste(model4_vars, collapse = " + "), "| cityid + year_month")
+)
+
+model4 <- fepois(model4_formula_main,
+                 offset = ~log_population,
+                 data   = data_clean)
+
+cat("Model 4 refit complete. Key interaction coefficients:\n")
+coef_check <- coef(model4)
+se_check   <- se(model4)
+required_names <- c("ACE_binaryHigh_ACE", "temp_low_ace", "temp_high_ace",
+                    "temp_sq_low_ace", "temp_sq_high_ace")
+print(data.frame(
+  coefficient = required_names,
+  estimate    = round(coef_check[required_names], 5),
+  std_error   = round(se_check[required_names],   5)
+), row.names = FALSE)
+
+
+# ============================================================================
+# Step 0c: Bootstrap settings
+# ============================================================================
+
+n_boot         <- 1000
+n_temp_points  <- 100
+
+se_ratio_max     <- 5
+coef_ratio_max   <- 5
+min_obs_per_cell <- 30
+
+# No temperature centering (main script uses raw temperature_mean)
+temp_mean_for_centering <- 0
+
+if (!exists("output_folder")) output_folder <- "C:/Users/a1230/Desktop/file"
+if (!exists("reference_temp")) reference_temp <- 18.0
+
+cat(sprintf("\n=== Cluster Bootstrap for IRR(T): %d replications planned ===\n", n_boot))
+cat(sprintf("ACE split  : fixed threshold = %.3f\n", ace_cutoff))
+cat(sprintf("Centering  : none (temp_mean_for_centering = 0)\n"))
+cat(sprintf("SE ratio max     : %.1f\n", se_ratio_max))
+cat(sprintf("Coef ratio max   : %.1f\n", coef_ratio_max))
+cat(sprintf("Min obs per cell : %d\n",   min_obs_per_cell))
+
+full_coefs <- coef(model4)
+full_se    <- se(model4)
+
+if (!all(required_names %in% names(full_coefs))) {
+  stop("model4 is missing required coefficients: ",
+       paste(required_names[!required_names %in% names(full_coefs)], collapse = ", "))
+}
+
+city_ids  <- unique(data_clean$cityid)
+n_cities  <- length(city_ids)
+cat(sprintf("Number of unique cities (resampling units): %d\n", n_cities))
+
+temp_seq_boot <- seq(min(data_clean$temperature_mean),
+                     max(data_clean$temperature_mean),
+                     length.out = n_temp_points)
+temp_p1_boot  <- quantile(data_clean$temperature_mean, 0.01, na.rm = TRUE)
+temp_p99_boot <- quantile(data_clean$temperature_mean, 0.99, na.rm = TRUE)
+
+model4_formula_boot <- as.formula(
+  paste("cases ~", paste(model4_vars, collapse = " + "), "| cityid + year_month")
+)
+cat("\nModel 4 formula used in every bootstrap replication:\n")
+print(model4_formula_boot)
+
+
+# ============================================================================
+# Step 1: Helper -- compute log_IRR(T) curve
+# ============================================================================
+
+compute_log_irr_curve <- function(coefs, temp_seq, center) {
+  if (!all(required_names %in% names(coefs))) {
+    return(rep(NA_real_, length(temp_seq)))
+  }
+  Tc <- temp_seq - center   # center = 0, so Tc = temp_seq
+  log_irr <- coefs["ACE_binaryHigh_ACE"] +
+    (coefs["temp_high_ace"] - coefs["temp_low_ace"]) * Tc +
+    (coefs["temp_sq_high_ace"] - coefs["temp_sq_low_ace"]) * Tc^2
+  as.numeric(log_irr)
+}
+
+# Sanity check
+sanity_temps <- c(18, 24.2, 26.7)
+cat("\nSanity check -- full-sample IRR at a few temperatures:\n")
+print(data.frame(
+  Temperature = sanity_temps,
+  IRR = round(exp(compute_log_irr_curve(full_coefs, sanity_temps, 0)), 4)
+))
+
+
+# ============================================================================
+# Step 2: Helper -- numerical-health check
+# ============================================================================
+
+check_numerical_health <- function(model_obj, data_boot, full_coefs, full_se,
+                                   required_names,
+                                   se_ratio_max, coef_ratio_max,
+                                   min_obs_per_cell) {
+  diagnostics <- list()
+  
+  # Check 1: convergence
+  conv_status <- tryCatch(model_obj$convStatus, error = function(e) NA)
+  diagnostics$conv_status <- conv_status
+  if (!is.null(conv_status) && !is.na(conv_status) && isFALSE(conv_status)) {
+    return(list(valid = FALSE, reason = "did_not_converge", diagnostics = diagnostics))
+  }
+  
+  # Check 2: required coefficients estimable
+  boot_coefs <- coef(model_obj)
+  if (!all(required_names %in% names(boot_coefs)) ||
+      any(is.na(boot_coefs[required_names]))) {
+    return(list(valid = FALSE, reason = "missing_or_NA_coefficient",
+                diagnostics = diagnostics))
+  }
+  
+  # Check 3: SEs finite
+  boot_se <- tryCatch(se(model_obj),
+                      error = function(e) rep(NA_real_, length(boot_coefs)))
+  if (!all(required_names %in% names(boot_se)) ||
+      any(is.na(boot_se[required_names])) ||
+      any(!is.finite(boot_se[required_names]))) {
+    return(list(valid = FALSE, reason = "missing_or_nonfinite_SE",
+                diagnostics = diagnostics))
+  }
+  
+  # Check 4: SE explosion
+  se_ratios <- boot_se[required_names] / full_se[required_names]
+  diagnostics$se_ratios <- se_ratios
+  if (any(se_ratios > se_ratio_max)) {
+    return(list(valid = FALSE, reason = "SE_exploded", diagnostics = diagnostics))
+  }
+  
+  # Check 5: coefficient explosion
+  coef_ratios <- abs(boot_coefs[required_names]) / abs(full_coefs[required_names])
+  diagnostics$coef_ratios <- coef_ratios
+  if (any(coef_ratios > coef_ratio_max)) {
+    return(list(valid = FALSE, reason = "coefficient_exploded",
+                diagnostics = diagnostics))
+  }
+  
+  # Check 6: temperature coverage in both ACE groups
+  decile_cuts <- quantile(data_boot$temperature_mean,
+                          probs = seq(0, 1, 0.1), na.rm = TRUE)
+  data_boot[, temp_decile := cut(temperature_mean, breaks = decile_cuts,
+                                 include.lowest = TRUE, labels = FALSE)]
+  
+  low_ace_bottom  <- nrow(data_boot[ACE_binary == "Low_ACE"  & temp_decile == 1])
+  low_ace_top     <- nrow(data_boot[ACE_binary == "Low_ACE"  & temp_decile == 10])
+  high_ace_bottom <- nrow(data_boot[ACE_binary == "High_ACE" & temp_decile == 1])
+  high_ace_top    <- nrow(data_boot[ACE_binary == "High_ACE" & temp_decile == 10])
+  
+  diagnostics$cell_counts <- c(low_ace_bottom  = low_ace_bottom,
+                               low_ace_top     = low_ace_top,
+                               high_ace_bottom = high_ace_bottom,
+                               high_ace_top    = high_ace_top)
+  
+  if (min(low_ace_bottom, low_ace_top,
+          high_ace_bottom, high_ace_top) < min_obs_per_cell) {
+    return(list(valid = FALSE, reason = "sparse_temperature_tail_cell",
+                diagnostics = diagnostics))
+  }
+  
+  list(valid = TRUE, reason = "ok", diagnostics = diagnostics)
+}
+
+
+# ============================================================================
+# Step 3: Bootstrap loop
+# ============================================================================
+
+irr_curve_matrix <- matrix(NA_real_, nrow = n_boot, ncol = n_temp_points)
+n_success        <- 0
+n_failed_hard    <- 0
+n_failed_health  <- 0
+
+failure_log <- data.table(
+  replication  = integer(0),
+  failure_type = character(0),
+  reason       = character(0)
+)
+diagnostics_log <- vector("list", n_boot)
+
+cat("\n=== Starting bootstrap loop ===\n")
+pb_start_time <- Sys.time()
+
+for (b in seq_len(n_boot)) {
+  
+  rep_result <- tryCatch({
+    
+    # 1) Resample cities with replacement
+    sampled_cities <- sample(city_ids, size = n_cities, replace = TRUE)
+    
+    # 2) Build resampled panel with unique cityid_boot per draw
+    #    data_boot inherits ACE_binary (9.73 threshold) and interaction
+    #    columns AS-IS from data_clean -- correct by construction above
+    boot_pieces <- vector("list", length(sampled_cities))
+    for (k in seq_along(sampled_cities)) {
+      piece <- data_clean[cityid == sampled_cities[k]]
+      piece <- copy(piece)
+      piece[, cityid_boot := paste0(as.character(sampled_cities[k]), "_draw", k)]
+      boot_pieces[[k]] <- piece
+    }
+    data_boot <- rbindlist(boot_pieces, use.names = TRUE)
+    data_boot[, cityid_boot := as.factor(cityid_boot)]
+    
+    # 3) Refit Model 4
+    formula_boot_fe <- as.formula(
+      paste("cases ~", paste(model4_vars, collapse = " + "),
+            "| cityid_boot + year_month")
+    )
+    model4_boot <- fepois(formula_boot_fe,
+                          offset = ~log_population,
+                          data   = data_boot,
+                          warn   = FALSE,
+                          notes  = FALSE)
+    
+    # 4) Numerical-health check
+    health <- check_numerical_health(
+      model_obj        = model4_boot,
+      data_boot        = data_boot,
+      full_coefs       = full_coefs,
+      full_se          = full_se,
+      required_names   = required_names,
+      se_ratio_max     = se_ratio_max,
+      coef_ratio_max   = coef_ratio_max,
+      min_obs_per_cell = min_obs_per_cell
+    )
+    
+    list(model = model4_boot, health = health)
+    
+  }, error = function(e) {
+    list(model  = NULL,
+         health = list(valid       = FALSE,
+                       reason      = paste0("hard_error: ", conditionMessage(e)),
+                       diagnostics = list()))
+  })
+  
+  # Bookkeeping
+  if (is.null(rep_result$model)) {
+    n_failed_hard <- n_failed_hard + 1
+    failure_log <- rbind(failure_log, data.table(
+      replication = b, failure_type = "hard_error",
+      reason = rep_result$health$reason))
+    diagnostics_log[[b]] <- rep_result$health$diagnostics
+    
+  } else if (!rep_result$health$valid) {
+    n_failed_health <- n_failed_health + 1
+    failure_log <- rbind(failure_log, data.table(
+      replication = b, failure_type = "health_check",
+      reason = rep_result$health$reason))
+    diagnostics_log[[b]] <- rep_result$health$diagnostics
+    
+  } else {
+    coefs_boot <- coef(rep_result$model)
+    log_irr_b  <- compute_log_irr_curve(coefs_boot, temp_seq_boot,
+                                        temp_mean_for_centering)
+    if (any(is.na(log_irr_b))) {
+      n_failed_health <- n_failed_health + 1
+      failure_log <- rbind(failure_log, data.table(
+        replication = b, failure_type = "health_check",
+        reason = "NA_in_computed_curve"))
+    } else {
+      n_success <- n_success + 1
+      irr_curve_matrix[b, ] <- log_irr_b
+    }
+    diagnostics_log[[b]] <- rep_result$health$diagnostics
+  }
+  
+  if (b %% 50 == 0) {
+    elapsed <- round(as.numeric(difftime(Sys.time(), pb_start_time, units = "mins")), 1)
+    cat(sprintf(
+      "  Completed %d / %d replications (%.1f min) | valid: %d, hard errors: %d, health-check failures: %d\n",
+      b, n_boot, elapsed, n_success, n_failed_hard, n_failed_health))
+  }
+}
+
+n_failed_total <- n_failed_hard + n_failed_health
+
+cat(sprintf("\n=== Bootstrap loop complete ===\n"))
+cat(sprintf("Valid replications kept       : %d / %d (%.1f%%)\n",
+            n_success, n_boot, 100 * n_success / n_boot))
+cat(sprintf("Excluded -- hard error        : %d / %d (%.1f%%)\n",
+            n_failed_hard,   n_boot, 100 * n_failed_hard   / n_boot))
+cat(sprintf("Excluded -- health-check fail : %d / %d (%.1f%%)\n",
+            n_failed_health, n_boot, 100 * n_failed_health / n_boot))
+
+if (nrow(failure_log) > 0) {
+  cat("\nBreakdown of health-check failure reasons:\n")
+  print(failure_log[, .N, by = .(failure_type, reason)][order(-N)])
+}
+
+if (n_success < 0.5 * n_boot) {
+  warning("Fewer than 50% of bootstrap replications passed the numerical-health filter.")
+}
+
+output_folder_boot <- output_folder
+if (!dir.exists(output_folder_boot)) dir.create(output_folder_boot, recursive = TRUE)
+
+fwrite(failure_log,
+       file.path(output_folder_boot, "bootstrap_exclusion_log_threshold973.csv"))
+cat("\nExclusion log saved to:",
+    file.path(output_folder_boot, "bootstrap_exclusion_log_threshold973.csv"), "\n")
+
+diag_rows <- lapply(seq_len(n_boot), function(b) {
+  d <- diagnostics_log[[b]]
+  if (is.null(d) || length(d) == 0 || is.null(d$se_ratios)) return(NULL)
+  data.table(
+    replication = b,
+    coefficient = names(d$se_ratios),
+    se_ratio    = as.numeric(d$se_ratios),
+    coef_ratio  = if (!is.null(d$coef_ratios))
+      as.numeric(d$coef_ratios[names(d$se_ratios)]) else NA_real_
+  )
+})
+diag_table <- rbindlist(diag_rows, use.names = TRUE, fill = TRUE)
+if (nrow(diag_table) > 0) {
+  fwrite(diag_table,
+         file.path(output_folder_boot,
+                   "bootstrap_health_diagnostics_threshold973_all_reps.csv"))
+  cat("Per-replication diagnostics saved.\n")
+}
+
+
+# ============================================================================
+# Step 4: Compute empirical IRR(T) with 90% and 95% bootstrap CIs
+# ============================================================================
+
+cat("\n=== Step 4: Computing empirical IRR with 90% and 95% bootstrap CIs ===\n")
+
+valid_rows             <- which(!is.na(irr_curve_matrix[, 1]))
+irr_curve_matrix_valid <- irr_curve_matrix[valid_rows, , drop = FALSE]
+cat(sprintf("Computing CIs from %d valid replications.\n",
+            nrow(irr_curve_matrix_valid)))
+
+irr_matrix_exp <- exp(irr_curve_matrix_valid)
+
+irr_boot_point   <- apply(irr_matrix_exp, 2, median,   na.rm = TRUE)
+irr_boot_mean    <- apply(irr_matrix_exp, 2, mean,     na.rm = TRUE)
+irr_boot_lower95 <- apply(irr_matrix_exp, 2, quantile, probs = 0.025, na.rm = TRUE)
+irr_boot_upper95 <- apply(irr_matrix_exp, 2, quantile, probs = 0.975, na.rm = TRUE)
+irr_boot_lower90 <- apply(irr_matrix_exp, 2, quantile, probs = 0.05,  na.rm = TRUE)
+irr_boot_upper90 <- apply(irr_matrix_exp, 2, quantile, probs = 0.95,  na.rm = TRUE)
+
+irr_bootstrap_results <- data.frame(
+  Temperature      = temp_seq_boot,
+  IRR_boot_median  = irr_boot_point,
+  IRR_boot_mean    = irr_boot_mean,
+  IRR_boot_lower90 = irr_boot_lower90,
+  IRR_boot_upper90 = irr_boot_upper90,
+  IRR_boot_lower95 = irr_boot_lower95,
+  IRR_boot_upper95 = irr_boot_upper95,
+  n_valid_draws    = colSums(!is.na(irr_matrix_exp))
+)
+
+cat("Sample of bootstrap IRR results at a few temperatures:\n")
+sample_idx_boot <- round(seq(1, nrow(irr_bootstrap_results), length.out = 5))
+print(irr_bootstrap_results[sample_idx_boot, ])
+
+
+# ============================================================================
+# Step 5: Visualization -- nested 90%/95% CI ribbon plot
+# ============================================================================
+
+cat("\n=== Step 5: Creating Bootstrap IRR Visualization (90%/95% nested CI) ===\n")
+
+p_boot_nested <- ggplot(irr_bootstrap_results, aes(x = Temperature)) +
+  geom_ribbon(aes(ymin = IRR_boot_lower95, ymax = IRR_boot_upper95,
+                  fill = "95% CI"), alpha = 0.9) +
+  geom_ribbon(aes(ymin = IRR_boot_lower90, ymax = IRR_boot_upper90,
+                  fill = "90% CI"), alpha = 0.9) +
+  geom_line(aes(y = IRR_boot_median), color = "#0B3D5C", linewidth = 1.3) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "black") +
+  geom_vline(xintercept = reference_temp,
+             color = "gray20", linetype = "solid", linewidth = 1) +
+  geom_vline(xintercept = c(temp_p1_boot, temp_p99_boot),
+             color = "gray60", linetype = "dotted") +
+  scale_fill_manual(
+    name   = "Bootstrap\ninterval",
+    values = c("95% CI" = "#D6EAF5", "90% CI" = "#9CCDE8"),
+    breaks = c("95% CI", "90% CI")
+  ) +
+  labs(
+    title    = "Protective Effect of High ACE vs Temperature (Cluster Bootstrap, Fixed Threshold 9.73)",
+    subtitle = sprintf(
+      "ACE split: fixed threshold = 9.73 (High_ACE if ACE_density >= 9.73); %d / %d replications retained.\nDotted lines = P1/P99 of observed temperature.",
+      n_success, n_boot),
+    x       = "Mean Temperature (C)",
+    y       = "Incidence Rate Ratio (IRR)",
+    caption = paste0(
+      "Percentile bootstrap CI; resampling at the city level.\n",
+      sprintf("%d replications excluded for non-convergence / SE or coefficient explosion / sparse temperature-tail coverage.\n",
+              n_failed_total),
+      "Exclusion criteria are about numerical stability of the fit, not about curve shape."
+    )
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 15),
+    plot.subtitle   = element_text(size = 10, color = "gray40"),
+    plot.caption    = element_text(size = 8,  color = "gray50"),
+    legend.position = "right"
+  )
+
+ggsave(file.path(output_folder_boot,
+                 "ACE_Protection_IRR_Bootstrap_Threshold973_90_95.png"),
+       plot = p_boot_nested, width = 12, height = 7, dpi = 300)
+cat("Bootstrap IRR plot (90%/95% nested CI) saved.\n")
+
+
+# ============================================================================
+# Step 5b: Spaghetti plot
+# ============================================================================
+
+cat("\n=== Step 5b: Creating Spaghetti Plot ===\n")
+
+full_curves_long <- data.frame(
+  replication = rep(seq_len(nrow(irr_matrix_exp)), times = ncol(irr_matrix_exp)),
+  Temperature = rep(temp_seq_boot, each = nrow(irr_matrix_exp)),
+  IRR         = as.vector(irr_matrix_exp)
+)
+
+n_replications <- length(unique(full_curves_long$replication))
+cat(sprintf("Visualizing %d replications x %d temperature points\n",
+            n_replications, n_temp_points))
+
+fan_bands <- full_curves_long %>%
+  group_by(Temperature) %>%
+  summarise(
+    median  = median(IRR),
+    q025    = quantile(IRR, 0.025),
+    q975    = quantile(IRR, 0.975),
+    q10     = quantile(IRR, 0.10),
+    q90     = quantile(IRR, 0.90),
+    q25     = quantile(IRR, 0.25),
+    q75     = quantile(IRR, 0.75),
+    n_draws = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(Temperature)
+
+spaghetti_alpha <- max(0.02, min(0.08, 50 / n_replications))
+
+p_spaghetti <- ggplot() +
+  geom_line(data = full_curves_long,
+            aes(x = Temperature, y = IRR, group = replication),
+            color = "#2E86AB", alpha = spaghetti_alpha, linewidth = 0.3) +
+  geom_line(data = fan_bands, aes(x = Temperature, y = median),
+            color = "#0B3D5C", linewidth = 1.2) +
+  geom_line(data = fan_bands, aes(x = Temperature, y = q025),
+            color = "#0B3D5C", linewidth = 0.6, linetype = "dashed") +
+  geom_line(data = fan_bands, aes(x = Temperature, y = q975),
+            color = "#0B3D5C", linewidth = 0.6, linetype = "dashed") +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "black", linewidth = 0.5) +
+  geom_vline(xintercept = reference_temp, color = "gray30", linewidth = 0.8) +
+  geom_vline(xintercept = c(temp_p1_boot, temp_p99_boot),
+             color = "gray60", linetype = "dotted") +
+  coord_cartesian(ylim = c(0, quantile(full_curves_long$IRR, 0.99))) +
+  labs(
+    title    = "All Bootstrap IRR(T) Curves (Spaghetti Plot, Fixed Threshold 9.73, Health-Filtered)",
+    subtitle = sprintf(
+      "%d replications retained after excluding %d for numerical instability; dark line = pointwise median",
+      n_replications, n_failed_total),
+    x       = "Mean Temperature (C)",
+    y       = "Incidence Rate Ratio (IRR)",
+    caption = "Each thin blue line is one bootstrap replication's full IRR(T) curve.\nDotted vertical lines = P1/P99 of observed temperature."
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(size = 10, color = "gray40")
+  )
+
+ggsave(file.path(output_folder_boot,
+                 "IRR_bootstrap_spaghetti_plot_threshold973.png"),
+       plot = p_spaghetti, width = 12, height = 7, dpi = 300)
+cat("Spaghetti plot saved.\n")
+
+
+# ============================================================================
+# Step 5c: Fan chart and Combined plot
+# ============================================================================
+
+cat("\n=== Step 5c: Creating Fan Chart and Combined Plot ===\n")
+
+p_fan <- ggplot(fan_bands, aes(x = Temperature)) +
+  geom_ribbon(aes(ymin = q025, ymax = q975, fill = "95%"), alpha = 0.9) +
+  geom_ribbon(aes(ymin = q10,  ymax = q90,  fill = "80%"), alpha = 0.9) +
+  geom_ribbon(aes(ymin = q25,  ymax = q75,  fill = "50%"), alpha = 0.9) +
+  geom_line(aes(y = median), color = "#0B3D5C", linewidth = 1.3) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "black") +
+  geom_vline(xintercept = reference_temp, color = "gray30", linewidth = 0.8) +
+  geom_vline(xintercept = c(temp_p1_boot, temp_p99_boot),
+             color = "gray60", linetype = "dotted") +
+  scale_fill_manual(
+    name   = "Bootstrap\nprobability band",
+    values = c("95%" = "#D6EAF5", "80%" = "#9CCDE8", "50%" = "#2E86AB"),
+    breaks = c("95%", "80%", "50%")
+  ) +
+  coord_cartesian(ylim = c(0, quantile(full_curves_long$IRR, 0.99))) +
+  labs(
+    title    = "Bootstrap IRR(T) Fan Chart (Fixed Threshold 9.73, Health-Filtered)",
+    subtitle = "Nested empirical probability bands (50% / 80% / 95%)",
+    x       = "Mean Temperature (C)",
+    y       = "Incidence Rate Ratio (IRR)",
+    caption = "Darker shading = higher probability mass. Dotted vertical lines = P1/P99 of observed temperature."
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 15),
+    plot.subtitle   = element_text(size = 10, color = "gray40"),
+    legend.position = "right"
+  )
+
+ggsave(file.path(output_folder_boot,
+                 "IRR_bootstrap_fan_chart_threshold973.png"),
+       plot = p_fan, width = 12, height = 7, dpi = 300)
+cat("Fan chart saved.\n")
+
+p_combined <- ggplot() +
+  geom_ribbon(data = fan_bands,
+              aes(x = Temperature, ymin = q025, ymax = q975),
+              fill = "#D6EAF5", alpha = 0.6) +
+  geom_ribbon(data = fan_bands,
+              aes(x = Temperature, ymin = q10, ymax = q90),
+              fill = "#9CCDE8", alpha = 0.5) +
+  geom_line(data = full_curves_long,
+            aes(x = Temperature, y = IRR, group = replication),
+            color = "#0B3D5C", alpha = spaghetti_alpha * 1.5, linewidth = 0.25) +
+  geom_line(data = fan_bands, aes(x = Temperature, y = median),
+            color = "#E74C3C", linewidth = 1.3) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "black") +
+  geom_vline(xintercept = reference_temp, color = "gray30", linewidth = 0.8) +
+  geom_vline(xintercept = c(temp_p1_boot, temp_p99_boot),
+             color = "gray60", linetype = "dotted") +
+  coord_cartesian(ylim = c(0, quantile(full_curves_long$IRR, 0.99))) +
+  labs(
+    title    = "Bootstrap IRR(T): Individual Draws + Probability Bands (Fixed Threshold 9.73, Health-Filtered)",
+    subtitle = sprintf(
+      "%d replications (thin dark lines) under 80%%/95%% empirical bands; red = pointwise median",
+      n_replications),
+    x       = "Mean Temperature (C)",
+    y       = "Incidence Rate Ratio (IRR)",
+    caption = "Light blue = 95% band, medium blue = 80% band. Dotted vertical lines = P1/P99 of observed temperature."
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 15),
+    plot.subtitle = element_text(size = 10, color = "gray40")
+  )
+
+ggsave(file.path(output_folder_boot,
+                 "IRR_bootstrap_combined_spaghetti_fan_threshold973.png"),
+       plot = p_combined, width = 12, height = 7, dpi = 300)
+cat("Combined spaghetti+fan plot saved.\n")
+
+
+# ============================================================================
+# Step 6: Export full results table
+# ============================================================================
+
+write.csv(irr_bootstrap_results,
+          file.path(output_folder_boot,
+                    "IRR_bootstrap_results_threshold973_90_95.csv"),
+          row.names = FALSE)
+cat("\nFull bootstrap IRR results (90% & 95% CI) saved to:\n  ",
+    file.path(output_folder_boot,
+              "IRR_bootstrap_results_threshold973_90_95.csv"), "\n")
+
+
+# ============================================================================
+# Step 7: Compare with previous run (if file exists)
+# ============================================================================
+
+uncentered_path <- file.path(output_folder_boot,
+                             "IRR_bootstrap_results_by_temperature.csv")
+
+if (file.exists(uncentered_path)) {
+  cat("\n=== Step 7: Comparing current vs previous bootstrap results ===\n")
+  irr_previous <- read.csv(uncentered_path)
+  lower95_col <- if ("IRR_boot_lower95" %in% names(irr_previous)) "IRR_boot_lower95" else "IRR_boot_lower"
+  upper95_col <- if ("IRR_boot_upper95" %in% names(irr_previous)) "IRR_boot_upper95" else "IRR_boot_upper"
+  
+  before_after <- data.frame(
+    Temperature          = irr_bootstrap_results$Temperature,
+    IRR_current_median   = irr_bootstrap_results$IRR_boot_median,
+    IRR_current_lower95  = irr_bootstrap_results$IRR_boot_lower95,
+    IRR_current_upper95  = irr_bootstrap_results$IRR_boot_upper95,
+    IRR_previous_median  = irr_previous$IRR_boot_median,
+    IRR_previous_lower95 = irr_previous[[lower95_col]],
+    IRR_previous_upper95 = irr_previous[[upper95_col]]
+  )
+  before_after$width_current  <- before_after$IRR_current_upper95  - before_after$IRR_current_lower95
+  before_after$width_previous <- before_after$IRR_previous_upper95 - before_after$IRR_previous_lower95
+  before_after$width_ratio    <- before_after$width_current / before_after$width_previous
+  
+  cat("\nWidth comparison at key temperatures:\n")
+  for (kt in c(temp_p1_boot, 18, 24.2, 25, 26.7, temp_p99_boot)) {
+    idx <- which.min(abs(before_after$Temperature - kt))
+    cat(sprintf("\nT = %.1f C:\n", before_after$Temperature[idx]))
+    cat(sprintf("  Current  : 95%% CI = [%.3f, %.3f]  (width = %.3f)\n",
+                before_after$IRR_current_lower95[idx],
+                before_after$IRR_current_upper95[idx],
+                before_after$width_current[idx]))
+    cat(sprintf("  Previous : 95%% CI = [%.3f, %.3f]  (width = %.3f)\n",
+                before_after$IRR_previous_lower95[idx],
+                before_after$IRR_previous_upper95[idx],
+                before_after$width_previous[idx]))
+    cat(sprintf("  Width ratio (current / previous): %.3f\n",
+                before_after$width_ratio[idx]))
+  }
+  
+  write.csv(before_after,
+            file.path(output_folder_boot,
+                      "IRR_bootstrap_threshold973_vs_previous_comparison.csv"),
+            row.names = FALSE)
+  cat("\nComparison table saved.\n")
+} else {
+  cat("\n[Note] Previous results file not found. Skipping comparison.\n")
+}
+
+
+# ============================================================================
+# Step 8: Summary
+# ============================================================================
+
+cat("\n======= Bootstrap IRR Analysis Complete (Fixed Threshold 9.73, 90%/95% CI) =======\n")
+cat(sprintf("ACE split            : fixed threshold = %.3f\n", ace_cutoff))
+cat(sprintf("High ACE rows        : %d (%.1f%% of data_clean)\n",
+            sum(data_clean$ACE_binary == "High_ACE"),
+            100 * sum(data_clean$ACE_binary == "High_ACE") / nrow(data_clean)))
+cat(sprintf("Low  ACE rows        : %d (%.1f%% of data_clean)\n",
+            sum(data_clean$ACE_binary == "Low_ACE"),
+            100 * sum(data_clean$ACE_binary == "Low_ACE") / nrow(data_clean)))
+cat(sprintf("Replications requested        : %d\n", n_boot))
+cat(sprintf("Valid (kept for CI)            : %d (%.1f%%)\n",
+            n_success, 100 * n_success / n_boot))
+cat(sprintf("Excluded -- hard error         : %d (%.1f%%)\n",
+            n_failed_hard,   100 * n_failed_hard   / n_boot))
+cat(sprintf("Excluded -- health-check fail  : %d (%.1f%%)\n",
+            n_failed_health, 100 * n_failed_health / n_boot))
+
+cat("\nSuggested sentence for your Methods section:\n")
+cat(sprintf(
+  paste0(
+    "  \"Areas with ACE density >= %.2f were classified as high-ACE (Hansen\n",
+    "   panel threshold estimate: gamma* = 9.7292, 95%% CI: [8.5960, 10.6510]).\n",
+    "   Of %d cluster-bootstrap replications, %d (%.1f%%) were excluded prior\n",
+    "   to computing the IRR(T) curve based on pre-specified, curve-shape-\n",
+    "   independent numerical-health criteria (non-convergence, SE or coefficient\n",
+    "   magnitude exceeding %gx the full-sample estimate, or fewer than %d\n",
+    "   observations in a temperature-decile by ACE-group cell). We report both\n",
+    "   90%% and 95%% percentile bootstrap intervals from the %d replications\n",
+    "   that passed all checks.\"\n"
+  ),
+  ace_cutoff, n_boot, n_failed_total, 100 * n_failed_total / n_boot,
+  se_ratio_max, min_obs_per_cell, n_success
+))
+
+cat("\nOutputs saved:\n")
+cat("  1. ACE_Protection_IRR_Bootstrap_Threshold973_90_95.png        (90%/95% nested bands)\n")
+cat("  2. IRR_bootstrap_spaghetti_plot_threshold973.png              (all individual curves)\n")
+cat("  3. IRR_bootstrap_fan_chart_threshold973.png                   (50%/80%/95% probability bands)\n")
+cat("  4. IRR_bootstrap_combined_spaghetti_fan_threshold973.png      (curves + probability bands)\n")
+cat("  5. IRR_bootstrap_results_threshold973_90_95.csv               (full results table)\n")
+cat("  6. bootstrap_exclusion_log_threshold973.csv                   (exclusion reasons)\n")
+cat("  7. bootstrap_health_diagnostics_threshold973_all_reps.csv     (SE/coef ratios)\n")
+
+cat("\n======= End of Fixed Threshold 9.73 Bootstrap Script =======\n")

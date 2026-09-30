@@ -1,0 +1,129 @@
+#
+#
+#      设定一 Model_Spline_ACE  : ACE做RCS样条，温度线性+二次项
+#      设定二 Model_Spline_Temp : 温度做RCS样条，ACE连续线性(中心化)
+#      设定三 Model_Spline_2D   : ACE和温度都做RCS样条，张量积交互曲面
+#
+# 依赖：data_clean（已剔除ACE<=0）, model3_vars, control_vars
+#       均沿用前文(第4节)已生成的对象；本脚本会重新构造 base_vars_thr 和
+#       ACE_density_c，不依赖第9.4节是否已运行过
+#
+# ############################################################################
+
+library(splines)
+library(fixest)
+library(data.table)
+
+cat("\n\n======= 9.8 Spline-based Interaction Models (仅分析部分) =======\n")
+
+# ----------------------------------------------------------------------------
+# 0. 基础变量准备（不依赖第9.4节是否已运行，独立可跑）
+# ----------------------------------------------------------------------------
+base_vars_thr <- model3_vars[!model3_vars %in% c("temperature_mean", "temperature_sq", "ACE_density")]
+
+data_clean[, ACE_density_c := ACE_density - mean(ACE_density, na.rm = TRUE)]
+
+ace_percentiles <- quantile(data_clean$ACE_density, probs = c(0.10, 0.25, 0.50, 0.75, 0.90),
+                            na.rm = TRUE)
+
+# ############################################################################
+# 设定一：Model_Spline_ACE —— ACE做RCS样条，温度线性+二次项
+# ############################################################################
+cat("\n=== 设定一 Model_Spline_ACE: ACE样条 × 温度线性/二次项交互 ===\n")
+
+spline_df_ace <- 4
+
+ace_spline_mat <- ns(data_clean$ACE_density, df = spline_df_ace)
+for (k in seq_len(ncol(ace_spline_mat))) {
+  data_clean[[paste0("ace_sp", k)]]           <- ace_spline_mat[, k]
+  data_clean[[paste0("temp_x_ace_sp", k)]]    <- data_clean$temperature_mean * ace_spline_mat[, k]
+  data_clean[[paste0("temp_sq_x_ace_sp", k)]] <- data_clean$temperature_sq   * ace_spline_mat[, k]
+}
+
+ace_sp_main_vars  <- paste0("ace_sp", seq_len(ncol(ace_spline_mat)))
+ace_sp_inter_vars <- c(
+  paste0("temp_x_ace_sp", seq_len(ncol(ace_spline_mat))),
+  paste0("temp_sq_x_ace_sp", seq_len(ncol(ace_spline_mat)))
+)
+
+model_spline_ace_vars <- c(base_vars_thr, "temperature_mean", "temperature_sq",
+                           ace_sp_main_vars, ace_sp_inter_vars)
+model_spline_ace_formula <- as.formula(
+  paste("cases ~", paste(model_spline_ace_vars, collapse = " + "), "| cityid + year_month")
+)
+
+model_spline_ace <- fepois(model_spline_ace_formula, offset = ~log_population,
+                           data = data_clean, notes = FALSE)
+cat("Model_Spline_ACE 拟合完成\n")
+print(summary(model_spline_ace))
+
+# ############################################################################
+# 设定二：Model_Spline_Temp —— 温度做RCS样条，ACE连续线性(中心化)
+# ############################################################################
+cat("\n=== 设定二 Model_Spline_Temp: 温度样条 × ACE连续线性交互 ===\n")
+
+spline_df_temp <- 4
+
+temp_spline_mat <- ns(data_clean$temperature_mean, df = spline_df_temp)
+for (k in seq_len(ncol(temp_spline_mat))) {
+  data_clean[[paste0("temp_sp", k)]]        <- temp_spline_mat[, k]
+  data_clean[[paste0("temp_sp_x_ACEc", k)]] <- temp_spline_mat[, k] * data_clean$ACE_density_c
+}
+
+temp_sp_main_vars  <- paste0("temp_sp", seq_len(ncol(temp_spline_mat)))
+temp_sp_inter_vars <- paste0("temp_sp_x_ACEc", seq_len(ncol(temp_spline_mat)))
+
+model_spline_temp_vars <- c(base_vars_thr, "ACE_density_c", temp_sp_main_vars, temp_sp_inter_vars)
+model_spline_temp_formula <- as.formula(
+  paste("cases ~", paste(model_spline_temp_vars, collapse = " + "), "| cityid + year_month")
+)
+
+model_spline_temp <- fepois(model_spline_temp_formula, offset = ~log_population,
+                            data = data_clean, notes = FALSE)
+cat("Model_Spline_Temp 拟合完成\n")
+print(summary(model_spline_temp))
+
+# ############################################################################
+# 设定三：Model_Spline_2D —— ACE和温度都做样条，张量积交互曲面
+# ############################################################################
+cat("\n=== 设定三 Model_Spline_2D: ACE样条 × 温度样条 张量积交互曲面 ===\n")
+
+spline_df_ace_2d  <- 3
+spline_df_temp_2d <- 3
+
+ace_spline_2d  <- ns(data_clean$ACE_density,      df = spline_df_ace_2d)
+temp_spline_2d <- ns(data_clean$temperature_mean, df = spline_df_temp_2d)
+
+tensor_vars <- c()
+for (i in seq_len(ncol(ace_spline_2d))) {
+  for (j in seq_len(ncol(temp_spline_2d))) {
+    var_name <- paste0("tensor_ace", i, "_temp", j)
+    data_clean[[var_name]] <- ace_spline_2d[, i] * temp_spline_2d[, j]
+    tensor_vars <- c(tensor_vars, var_name)
+  }
+}
+
+ace_sp2d_main  <- paste0("ace_sp2d_", seq_len(ncol(ace_spline_2d)))
+temp_sp2d_main <- paste0("temp_sp2d_", seq_len(ncol(temp_spline_2d)))
+for (i in seq_len(ncol(ace_spline_2d)))  data_clean[[ace_sp2d_main[i]]]  <- ace_spline_2d[, i]
+for (j in seq_len(ncol(temp_spline_2d))) data_clean[[temp_sp2d_main[j]]] <- temp_spline_2d[, j]
+
+model_spline_2d_vars <- c(base_vars_thr, ace_sp2d_main, temp_sp2d_main, tensor_vars)
+model_spline_2d_formula <- as.formula(
+  paste("cases ~", paste(model_spline_2d_vars, collapse = " + "), "| cityid + year_month")
+)
+
+model_spline_2d <- fepois(model_spline_2d_formula, offset = ~log_population,
+                          data = data_clean, notes = FALSE)
+cat("Model_Spline_2D 拟合完成\n")
+print(summary(model_spline_2d))
+
+# ############################################################################
+# 三种设定的BIC比较
+# ############################################################################
+cat("\n=== 三种样条设定BIC比较 ===\n")
+cat(sprintf("设定一 Spline_ACE  : BIC = %.1f\n", BIC(model_spline_ace)))
+cat(sprintf("设定二 Spline_Temp : BIC = %.1f\n", BIC(model_spline_temp)))
+cat(sprintf("设定三 Spline_2D   : BIC = %.1f\n", BIC(model_spline_2d)))
+
+cat("\n======= 9.8 三种样条交互模型拟合全部完成（无可视化）=======\n")

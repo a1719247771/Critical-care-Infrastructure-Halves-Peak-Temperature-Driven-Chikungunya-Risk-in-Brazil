@@ -1,0 +1,349 @@
+
+library(openxlsx)
+
+cat("\n======= Exporting Spline Model Comparison Table to Excel =======\n")
+
+output_folder <- "C:/Users/a1230/Desktop/file"
+if (!dir.exists(output_folder)) dir.create(output_folder, recursive = TRUE)
+
+# --------------------------------------------------------------------------
+# Create workbook and worksheet
+# --------------------------------------------------------------------------
+wb <- createWorkbook()
+addWorksheet(wb, "Spline Model Comparison")
+
+# --------------------------------------------------------------------------
+# Define styles
+# --------------------------------------------------------------------------
+title_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 13,
+  textDecoration = "bold", halign = "left", valign = "center"
+)
+header_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  textDecoration = "bold", halign = "center", valign = "center",
+  border = "Bottom", borderColour = "#000000"
+)
+var_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "left", valign = "center"
+)
+coef_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "center", valign = "center"
+)
+se_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "center", valign = "center",
+  fontColour = "#444444"
+)
+section_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  textDecoration = "bold", halign = "left", valign = "center"
+)
+stat_label_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "left", valign = "center"
+)
+stat_val_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "center", valign = "center"
+)
+note_style <- createStyle(
+  fontName = "Times New Roman", fontSize = 9,
+  halign = "left", valign = "center",
+  fontColour = "#666666"
+)
+top_border_style_var <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "left", valign = "center",
+  border = "Top", borderColour = "#000000"
+)
+top_border_style_center <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "center", valign = "center",
+  border = "Top", borderColour = "#000000"
+)
+bottom_border_style_var <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "left", valign = "center",
+  border = "Bottom", borderColour = "#000000"
+)
+bottom_border_style_center <- createStyle(
+  fontName = "Times New Roman", fontSize = 11,
+  halign = "center", valign = "center",
+  border = "Bottom", borderColour = "#000000"
+)
+
+# --------------------------------------------------------------------------
+# Model list and column headers
+# --------------------------------------------------------------------------
+models_list_spline <- list(
+  model_spline_ace,
+  model_spline_temp,
+  model_spline_2d
+)
+
+col_headers <- c(
+  "(1) Spline_ACE",
+  "(2) Spline_Temp",
+  "(3) Spline_2D"
+)
+
+col_subtitles <- c(
+  "ACE RCS Spline\n× Temp Linear/Quadratic",
+  "Temp RCS Spline\n× ACE Linear (Centered)",
+  "ACE & Temp RCS Splines\nTensor Product Surface"
+)
+
+n_models <- length(models_list_spline)
+
+# --------------------------------------------------------------------------
+# Helper: significance stars
+# --------------------------------------------------------------------------
+sig_stars <- function(p) {
+  ifelse(p < 0.001, "***",
+         ifelse(p < 0.01,  "**",
+                ifelse(p < 0.05,  "*",
+                       ifelse(p < 0.1,   ".", ""))))
+}
+
+# --------------------------------------------------------------------------
+# Define variable display order and labels
+# (spline basis columns will be appended after named vars)
+# --------------------------------------------------------------------------
+named_var_labels <- c(
+  "humidity_mean"          = "Humidity (mean)",
+  "pressure_mean"          = "Pressure (mean)",
+  "temperature_mean"       = "Temperature (mean)",
+  "wind_speed_mean"        = "Wind speed (mean)",
+  "temp_range"             = "Temperature range",
+  "temperature_sq"         = "Temperature (squared)",
+  "rainfall_sum"           = "Rainfall (sum)",
+  "log_pop_density"        = "Log population density",
+  "forest"                 = "Forest (%)",
+  "farming"                = "Farming (%)",
+  "urban"                  = "Urban (%)",
+  "ACE_density"            = "ACE density (continuous)",
+  "ACE_density_c"          = "ACE density (centered)",
+  "Surveillance_Index_std" = "Surveillance Index (std.)",
+  "Vector_Control_std"     = "Vector Control (std.)"
+)
+
+# --------------------------------------------------------------------------
+# Collect all variables across models; order: named vars first, splines after
+# --------------------------------------------------------------------------
+all_vars_raw <- unique(unlist(lapply(models_list_spline, function(m) names(coef(m)))))
+
+named_ordered  <- names(named_var_labels)[names(named_var_labels) %in% all_vars_raw]
+spline_vars    <- all_vars_raw[!all_vars_raw %in% names(named_var_labels)]
+final_var_list <- c(named_ordered, spline_vars)
+
+# --------------------------------------------------------------------------
+# Helper: display label for a variable
+# --------------------------------------------------------------------------
+var_label <- function(v) {
+  if (v %in% names(named_var_labels)) named_var_labels[v] else v
+}
+
+# --------------------------------------------------------------------------
+# Write table
+# --------------------------------------------------------------------------
+cr <- 1   # current row
+
+# ---- Title ----
+writeData(wb, 1,
+          x = "Table: Spline Interaction Model Comparison (Poisson Fixed Effects)",
+          startCol = 1, startRow = cr)
+addStyle(wb, 1, title_style, rows = cr, cols = 1)
+cr <- cr + 2
+
+# ---- Top border + Column headers ----
+writeData(wb, 1, x = "", startCol = 1, startRow = cr)
+addStyle(wb, 1, top_border_style_var, rows = cr, cols = 1)
+
+for (j in seq_len(n_models)) {
+  writeData(wb, 1, x = col_headers[j], startCol = j + 1, startRow = cr)
+  addStyle(wb, 1,
+           createStyle(fontName = "Times New Roman", fontSize = 11,
+                       textDecoration = "bold", halign = "center", valign = "center",
+                       border = "Top", borderColour = "#000000"),
+           rows = cr, cols = j + 1)
+}
+cr <- cr + 1
+
+# ---- Sub-headers (model description) ----
+writeData(wb, 1, x = "", startCol = 1, startRow = cr)
+addStyle(wb, 1, var_style, rows = cr, cols = 1)
+for (j in seq_len(n_models)) {
+  writeData(wb, 1, x = col_subtitles[j], startCol = j + 1, startRow = cr)
+  addStyle(wb, 1,
+           createStyle(fontName = "Times New Roman", fontSize = 9,
+                       halign = "center", valign = "center",
+                       fontColour = "#555555", wrapText = TRUE),
+           rows = cr, cols = j + 1)
+}
+cr <- cr + 1
+
+# ---- Dependent variable row (with bottom border) ----
+writeData(wb, 1, x = "Dependent variable", startCol = 1, startRow = cr)
+addStyle(wb, 1, bottom_border_style_var, rows = cr, cols = 1)
+for (j in seq_len(n_models)) {
+  writeData(wb, 1, x = "cases", startCol = j + 1, startRow = cr)
+  addStyle(wb, 1, bottom_border_style_center, rows = cr, cols = j + 1)
+}
+cr <- cr + 1
+
+# ---- Coefficients: named control variables ----
+writeData(wb, 1, x = "A. Control Variables", startCol = 1, startRow = cr)
+addStyle(wb, 1, section_style, rows = cr, cols = 1)
+cr <- cr + 1
+
+for (var in named_ordered) {
+  lbl <- var_label(var)
+  
+  # Coefficient row
+  writeData(wb, 1, x = lbl, startCol = 1, startRow = cr)
+  addStyle(wb, 1, var_style, rows = cr, cols = 1)
+  
+  for (j in seq_len(n_models)) {
+    m <- models_list_spline[[j]]
+    if (var %in% names(coef(m))) {
+      cf  <- coef(m)[var]
+      sv  <- se(m)[var]
+      pv  <- 2 * (1 - pnorm(abs(cf / sv)))
+      txt <- sprintf("%.4f%s", cf, sig_stars(pv))
+      writeData(wb, 1, x = txt, startCol = j + 1, startRow = cr)
+      addStyle(wb, 1, coef_style, rows = cr, cols = j + 1)
+    }
+  }
+  cr <- cr + 1
+  
+  # SE row
+  for (j in seq_len(n_models)) {
+    m <- models_list_spline[[j]]
+    if (var %in% names(coef(m))) {
+      sv  <- se(m)[var]
+      writeData(wb, 1, x = sprintf("(%.4f)", sv), startCol = j + 1, startRow = cr)
+      addStyle(wb, 1, se_style, rows = cr, cols = j + 1)
+    }
+  }
+  cr <- cr + 1
+}
+
+cr <- cr + 1  # blank row
+
+# ---- Coefficients: spline basis terms ----
+writeData(wb, 1, x = "B. Spline Basis & Interaction Terms", startCol = 1, startRow = cr)
+addStyle(wb, 1, section_style, rows = cr, cols = 1)
+cr <- cr + 1
+
+for (var in spline_vars) {
+  # Coefficient row
+  writeData(wb, 1, x = var, startCol = 1, startRow = cr)
+  addStyle(wb, 1, var_style, rows = cr, cols = 1)
+  
+  for (j in seq_len(n_models)) {
+    m <- models_list_spline[[j]]
+    if (var %in% names(coef(m))) {
+      cf  <- coef(m)[var]
+      sv  <- se(m)[var]
+      pv  <- 2 * (1 - pnorm(abs(cf / sv)))
+      txt <- sprintf("%.4f%s", cf, sig_stars(pv))
+      writeData(wb, 1, x = txt, startCol = j + 1, startRow = cr)
+      addStyle(wb, 1, coef_style, rows = cr, cols = j + 1)
+    }
+  }
+  cr <- cr + 1
+  
+  # SE row
+  for (j in seq_len(n_models)) {
+    m <- models_list_spline[[j]]
+    if (var %in% names(coef(m))) {
+      sv  <- se(m)[var]
+      writeData(wb, 1, x = sprintf("(%.4f)", sv), startCol = j + 1, startRow = cr)
+      addStyle(wb, 1, se_style, rows = cr, cols = j + 1)
+    }
+  }
+  cr <- cr + 1
+}
+
+cr <- cr + 1  # blank row
+
+# ---- Fixed effects (top border) ----
+writeData(wb, 1, x = "Fixed Effects", startCol = 1, startRow = cr)
+addStyle(wb, 1,
+         createStyle(fontName = "Times New Roman", fontSize = 11,
+                     textDecoration = "bold", halign = "left", valign = "center",
+                     border = "Top", borderColour = "#000000"),
+         rows = cr, cols = 1)
+for (j in seq_len(n_models)) {
+  writeData(wb, 1, x = "", startCol = j + 1, startRow = cr)
+  addStyle(wb, 1, top_border_style_center, rows = cr, cols = j + 1)
+}
+cr <- cr + 1
+
+for (fe_lbl in c("City (cityid)", "Year-month (year_month)")) {
+  writeData(wb, 1, x = fe_lbl, startCol = 1, startRow = cr)
+  addStyle(wb, 1, stat_label_style, rows = cr, cols = 1)
+  for (j in seq_len(n_models)) {
+    writeData(wb, 1, x = "Yes", startCol = j + 1, startRow = cr)
+    addStyle(wb, 1, stat_val_style, rows = cr, cols = j + 1)
+  }
+  cr <- cr + 1
+}
+
+cr <- cr + 1  # blank row
+
+# ---- Model statistics ----
+stat_list <- list(
+  "Observations"  = function(m) format(nobs(m), big.mark = ","),
+  "Pseudo R\u00B2" = function(m) sprintf("%.5f", m$pseudo_r2),
+  "AIC"           = function(m) format(round(AIC(m), 1), big.mark = ","),
+  "BIC"           = function(m) format(round(BIC(m), 1), big.mark = ",")
+)
+
+stat_names <- names(stat_list)
+for (i in seq_along(stat_list)) {
+  sname <- stat_names[i]
+  is_last <- (i == length(stat_list))
+  
+  lbl_sty <- if (is_last) bottom_border_style_var   else stat_label_style
+  val_sty <- if (is_last) bottom_border_style_center else stat_val_style
+  
+  writeData(wb, 1, x = sname, startCol = 1, startRow = cr)
+  addStyle(wb, 1, lbl_sty, rows = cr, cols = 1)
+  
+  for (j in seq_len(n_models)) {
+    writeData(wb, 1, x = stat_list[[sname]](models_list_spline[[j]]),
+              startCol = j + 1, startRow = cr)
+    addStyle(wb, 1, val_sty, rows = cr, cols = j + 1)
+  }
+  cr <- cr + 1
+}
+
+cr <- cr + 1
+
+# ---- Significance note ----
+writeData(wb, 1,
+          x = "Note: Standard errors in parentheses. Significance codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.1.",
+          startCol = 1, startRow = cr)
+addStyle(wb, 1, note_style, rows = cr, cols = 1)
+cr <- cr + 1
+
+writeData(wb, 1,
+          x = "All models estimated via Poisson QMLE with city and year-month fixed effects, with log population as offset.",
+          startCol = 1, startRow = cr)
+addStyle(wb, 1, note_style, rows = cr, cols = 1)
+
+# ---- Column widths and row heights ----
+setColWidths(wb, 1, cols = 1,               widths = 34)
+setColWidths(wb, 1, cols = 2:(n_models + 1), widths = 18)
+
+# Sub-header row height (for wrapped text)
+setRowHeights(wb, 1, rows = 5, heights = 36)
+
+# ---- Save ----
+output_file <- file.path(output_folder, "Spline_Model_Comparison_Table.xlsx")
+saveWorkbook(wb, output_file, overwrite = TRUE)
+cat(sprintf("\nSpline model comparison table saved to: %s\n", output_file))

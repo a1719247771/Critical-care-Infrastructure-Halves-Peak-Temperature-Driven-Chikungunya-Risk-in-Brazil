@@ -1,0 +1,39 @@
+# ============================================================
+# Supplementary analysis: share of case burden by vulnerability group
+# ============================================================
+
+cat("\n======= Supplementary analysis: share of case burden =======\n")
+
+total_all <- sum(validation_data$total_new_cases, na.rm = TRUE)
+
+burden_share <- validation_data[, .(
+  n_cities            = .N,
+  city_share_pct      = round(.N / nrow(validation_data) * 100, 1),
+  total_cases         = sum(total_new_cases, na.rm = TRUE),
+  case_share_pct      = round(sum(total_new_cases, na.rm = TRUE) / total_all * 100, 1),
+  n_cities_with_cases = sum(total_new_cases > 0),
+  outbreak_rate       = round(mean(total_new_cases > 0) * 100, 1)
+), by = vuln_group_3][order(vuln_group_3)]
+
+cat("\nShare of cities vs share of cases by vulnerability group:\n")
+print(burden_share)
+
+cat("\n--- Key comparison figures ---\n")
+cat("High-vulnerability cities: account for",
+    burden_share[vuln_group_3 == "High vulnerability", city_share_pct], "% of all cities,",
+    "and bear", burden_share[vuln_group_3 == "High vulnerability", case_share_pct], "% of national cases\n")
+cat("Low-vulnerability cities: account for",
+    burden_share[vuln_group_3 == "Low vulnerability", city_share_pct], "% of all cities,",
+    "and bear", burden_share[vuln_group_3 == "Low vulnerability", case_share_pct], "% of national cases\n")
+cat("Medium-vulnerability cities: account for",
+    burden_share[vuln_group_3 == "Medium vulnerability", city_share_pct], "% of all cities,",
+    "and bear", burden_share[vuln_group_3 == "Medium vulnerability", case_share_pct], "% of national cases\n")
+
+cat("\nTotal national cases in the validation period:", total_all, "\n")
+
+# Imbalance ratio: city share vs case share
+high_city_pct <- burden_share[vuln_group_3 == "High vulnerability", city_share_pct]
+high_case_pct <- burden_share[vuln_group_3 == "High vulnerability", case_share_pct]
+cat("\nCase share / city share of high-vulnerability cities =",
+    round(high_case_pct / high_city_pct, 2),
+    "(i.e.,", high_city_pct, "% of cities bear", high_case_pct, "% of cases)\n")

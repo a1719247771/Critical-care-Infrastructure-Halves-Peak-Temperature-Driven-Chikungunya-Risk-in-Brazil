@@ -1,0 +1,202 @@
+
+
+library(openxlsx)
+
+export_three_model_comparison <- function(model_median, model_threshold, model_continuous,
+                                          filename) {
+  
+  wb <- createWorkbook()
+  addWorksheet(wb, "ACE Model Comparison")
+  
+
+  title_style <- createStyle(fontSize = 13, fontName = "Times New Roman",
+                             textDecoration = "bold", halign = "center",
+                             border = "Bottom", borderColour = "black", borderStyle = "medium")
+  header_style <- createStyle(fontSize = 11, fontName = "Times New Roman",
+                              textDecoration = "bold", halign = "center",
+                              border = "Bottom", borderColour = "black", borderStyle = "thin")
+  var_style    <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "left")
+  coef_style   <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "center")
+  se_style     <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "center",
+                              fontColour = "#555555")
+
+  note_style   <- createStyle(fontSize = 10, fontName = "Times New Roman",
+                              textDecoration = "italic", halign = "left")
+  section_style <- createStyle(fontSize = 11, fontName = "Times New Roman",
+                               textDecoration = "bold", halign = "left",
+                               border = "Top", borderColour = "black", borderStyle = "thin")
+  bottom_style <- createStyle(fontSize = 11, fontName = "Times New Roman",
+                              halign = "center",
+                              border = "Top", borderColour = "black", borderStyle = "thin")
+  
+  models   <- list(model_median, model_threshold, model_continuous)
+  col_headers <- c("Median Split\n(Original)",
+                   "Hansen Threshold\nSplit",
+                   "Continuous Interaction\n(Robustness)")
+  
+  row <- 1
+
+  writeData(wb, 1, "Comparison of Three ACE Specifications within Model 4 Structure",
+            startCol = 1, startRow = row)
+  mergeCells(wb, 1, cols = 1:4, rows = row)
+  addStyle(wb, 1, title_style, rows = row, cols = 1:4, gridExpand = TRUE)
+  row <- row + 1
+
+  writeData(wb, 1, "Variable",      startCol = 1, startRow = row)
+  writeData(wb, 1, col_headers[1],  startCol = 2, startRow = row)
+  writeData(wb, 1, col_headers[2],  startCol = 3, startRow = row)
+  writeData(wb, 1, col_headers[3],  startCol = 4, startRow = row)
+  addStyle(wb, 1, header_style, rows = row, cols = 1:4, gridExpand = TRUE)
+  row <- row + 1
+  
+
+  writeData(wb, 1, "Dependent Variable: cases", startCol = 1, startRow = row)
+  mergeCells(wb, 1, cols = 1:4, rows = row)
+  addStyle(wb, 1, note_style, rows = row, cols = 1, gridExpand = TRUE)
+  row <- row + 1
+  
+
+  var_labels <- c(
+    "humidity_mean"               = "Humidity (mean)",
+    "pressure_mean"               = "Pressure (mean)",
+    "wind_speed_mean"             = "Wind speed (mean)",
+    "temp_range"                  = "Temperature range",
+    "rainfall_sum"                = "Rainfall (sum)",
+    "log_pop_density"             = "Log population density",
+    "forest"                      = "Forest (%)",
+    "farming"                     = "Farming (%)",
+    "urban"                       = "Urban (%)",
+    "Surveillance_Index_std"      = "Surveillance Index (std)",
+    "Vector_Control_std"          = "Vector Control (std)",
+    # Model 1: Median split
+    "ACE_binaryHigh_ACE"          = "ACE binary: High ACE",
+    "temp_low_ace"                = "Temp × Low ACE",
+    "temp_high_ace"               = "Temp × High ACE",
+    "temp_sq_low_ace"             = "Temp² × Low ACE",
+    "temp_sq_high_ace"            = "Temp² × High ACE",
+    # Model 2: Hansen threshold
+    "ACE_binary_thresholdHigh_ACE" = "ACE binary (threshold): High ACE",
+    "temp_low_ace_thr"            = "Temp × Low ACE (thr)",
+    "temp_high_ace_thr"           = "Temp × High ACE (thr)",
+    "temp_sq_low_ace_thr"         = "Temp² × Low ACE (thr)",
+    "temp_sq_high_ace_thr"        = "Temp² × High ACE (thr)",
+    # Model 3: Continuous
+    "temperature_mean"            = "Temperature (mean)",
+    "temperature_sq"              = "Temperature² ",
+    "ACE_density_c"               = "ACE density (centered)",
+    "temp_x_ACEc"                 = "Temp × ACE (centered)",
+    "temp2_x_ACEc"                = "Temp² × ACE (centered)"
+  )
+  
+  sig_star <- function(p) {
+    ifelse(p < 0.001, "***", ifelse(p < 0.01, "**", ifelse(p < 0.05, "*",
+                                                           ifelse(p < 0.1, ".", ""))))
+  }
+  
+  for (var in names(var_labels)) {
+    label <- var_labels[var]
+    writeData(wb, 1, label, startCol = 1, startRow = row)
+    addStyle(wb, 1, var_style, rows = row, cols = 1)
+    
+    for (j in 1:3) {
+      cf <- coef(models[[j]])
+      se <- se(models[[j]])
+      if (var %in% names(cf)) {
+        pv  <- 2 * (1 - pnorm(abs(cf[var] / se[var])))
+        txt <- sprintf("%.4f%s", cf[var], sig_star(pv))
+        writeData(wb, 1, txt, startCol = j + 1, startRow = row)
+        addStyle(wb, 1, coef_style, rows = row, cols = j + 1)
+      }
+    }
+    row <- row + 1
+    
+
+    for (j in 1:3) {
+      se_vals <- se(models[[j]])
+      if (var %in% names(se_vals)) {
+        writeData(wb, 1, sprintf("(%.4f)", se_vals[var]),
+                  startCol = j + 1, startRow = row)
+        addStyle(wb, 1, se_style, rows = row, cols = j + 1)
+      }
+    }
+    row <- row + 1
+  }
+  
+
+  writeData(wb, 1, "Fixed Effects", startCol = 1, startRow = row)
+  addStyle(wb, 1, section_style, rows = row, cols = 1:4, gridExpand = TRUE)
+  row <- row + 1
+  
+  for (fe_label in c("City FE", "Year-Month FE")) {
+    writeData(wb, 1, fe_label, startCol = 1, startRow = row)
+    addStyle(wb, 1, var_style, rows = row, cols = 1)
+    for (j in 2:4) {
+      writeData(wb, 1, "Yes", startCol = j, startRow = row)
+      addStyle(wb, 1, coef_style, rows = row, cols = j)
+    }
+    row <- row + 1
+  }
+
+  writeData(wb, 1, "Model Fit", startCol = 1, startRow = row)
+  addStyle(wb, 1, section_style, rows = row, cols = 1:4, gridExpand = TRUE)
+  row <- row + 1
+  
+  # Pseudo R2
+  writeData(wb, 1, "Pseudo R²", startCol = 1, startRow = row)
+  addStyle(wb, 1, var_style, rows = row, cols = 1)
+  for (j in 1:3) {
+    pr2 <- models[[j]]$pseudo_r2
+    writeData(wb, 1, sprintf("%.5f", pr2), startCol = j + 1, startRow = row)
+    addStyle(wb, 1, coef_style, rows = row, cols = j + 1)
+  }
+  row <- row + 1
+  
+  # BIC
+  writeData(wb, 1, "BIC", startCol = 1, startRow = row)
+  addStyle(wb, 1, var_style, rows = row, cols = 1)
+  for (j in 1:3) {
+    writeData(wb, 1, format(round(BIC(models[[j]]), 1), big.mark = ","),
+              startCol = j + 1, startRow = row)
+    addStyle(wb, 1, bottom_style, rows = row, cols = j + 1)
+  }
+  row <- row + 1
+  
+  # Observations
+  writeData(wb, 1, "Observations", startCol = 1, startRow = row)
+  addStyle(wb, 1, var_style, rows = row, cols = 1)
+  for (j in 1:3) {
+    writeData(wb, 1, format(nobs(models[[j]]), big.mark = ","),
+              startCol = j + 1, startRow = row)
+    addStyle(wb, 1, coef_style, rows = row, cols = j + 1)
+  }
+  row <- row + 1
+  
+
+  row <- row + 1
+  writeData(wb, 1,
+            "Note: Coefficients shown with standard errors in parentheses (clustered by city). Significance: *** p<0.001, ** p<0.01, * p<0.05, . p<0.1",
+            startCol = 1, startRow = row)
+  mergeCells(wb, 1, cols = 1:4, rows = row)
+  addStyle(wb, 1, note_style, rows = row, cols = 1)
+  row <- row + 1
+  writeData(wb, 1,
+            "Hansen threshold gamma = 9.7292 (95% CI: [8.5960, 10.6510]); Median split threshold = 7.2569",
+            startCol = 1, startRow = row)
+  mergeCells(wb, 1, cols = 1:4, rows = row)
+  addStyle(wb, 1, note_style, rows = row, cols = 1)
+  
+
+  setColWidths(wb, 1, cols = 1, widths = 30)
+  setColWidths(wb, 1, cols = 2:4, widths = 22)
+  
+  saveWorkbook(wb, filename, overwrite = TRUE)
+  cat("✓ 三模型比较表已导出至:", filename, "\n")
+}
+
+
+export_three_model_comparison(
+  model_median    = model4_median,
+  model_threshold = model4_threshold,
+  model_continuous = model4_continuous,
+  filename = file.path(output_folder, "ACE_ThreeModel_Comparison_Table.xlsx")
+)

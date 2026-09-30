@@ -1,0 +1,388 @@
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(scales)
+library(patchwork)
+
+
+
+if (!exists("irr_matrix_exp") || !exists("temp_seq_boot")) {
+  stop("`irr_matrix_exp` and/or `temp_seq_boot` not found.")
+}
+
+if (!exists("full_curves_long")) {
+  full_curves_long <- data.frame(
+    replication = rep(seq_len(nrow(irr_matrix_exp)), times = ncol(irr_matrix_exp)),
+    Temperature = rep(temp_seq_boot, each = nrow(irr_matrix_exp)),
+    IRR         = as.vector(irr_matrix_exp)
+  )
+}
+
+if (!exists("n_replications")) {
+  n_replications <- length(unique(full_curves_long$replication))
+}
+
+if (!exists("fan_bands")) {
+  fan_bands <- full_curves_long %>%
+    group_by(Temperature) %>%
+    summarise(
+      median  = median(IRR),
+      q025    = quantile(IRR, 0.025),
+      q975    = quantile(IRR, 0.975),
+      q05     = quantile(IRR, 0.05),
+      q95     = quantile(IRR, 0.95),
+      q10     = quantile(IRR, 0.10),
+      q90     = quantile(IRR, 0.90),
+      q25     = quantile(IRR, 0.25),
+      q75     = quantile(IRR, 0.75),
+      n_draws = n(),
+      .groups = "drop"
+    ) %>%
+    arrange(Temperature)
+} else if (!all(c("q05", "q95") %in% names(fan_bands))) {
+  q05_q95 <- full_curves_long %>%
+    group_by(Temperature) %>%
+    summarise(q05 = quantile(IRR, 0.05),
+              q95 = quantile(IRR, 0.95),
+              .groups = "drop")
+  fan_bands <- fan_bands %>% left_join(q05_q95, by = "Temperature")
+}
+
+if (!exists("reference_temp"))  reference_temp  <- 18.0
+if (!exists("temp_p1_plot"))    temp_p1_plot    <- if (exists("temp_p1_boot"))  temp_p1_boot  else quantile(temp_seq_boot, 0.01)
+if (!exists("temp_p99_plot"))   temp_p99_plot   <- if (exists("temp_p99_boot")) temp_p99_boot else quantile(temp_seq_boot, 0.99)
+if (!exists("n_failed_total"))  n_failed_total  <- 0L
+if (!exists("n_temp_points"))   n_temp_points   <- length(temp_seq_boot)
+
+spaghetti_alpha <- max(0.02, min(0.08, 50 / n_replications))
+
+output_folder_plot <- if (exists("output_folder_boot")) {
+  output_folder_boot
+} else if (exists("output_folder")) {
+  output_folder
+} else {
+  "C:/Users/a1230/Desktop/file"
+}
+if (!dir.exists(output_folder_plot)) dir.create(output_folder_plot, recursive = TRUE)
+
+
+ci95_long <- fan_bands %>%
+  select(Temperature, q025, q975) %>%
+  pivot_longer(cols = c(q025, q975),
+               names_to  = "bound",
+               values_to = "IRR") %>%
+  mutate(ci_label = "95% CI")
+
+
+cat("\n=== Building Spaghetti Plot ===\n")
+
+p_spaghetti <- ggplot() +
+  
+  # Layer 1: 90% CI ribbon
+  geom_ribbon(
+    data = fan_bands,
+    aes(x = Temperature, ymin = q05, ymax = q95, color = "90% CI"),
+    fill      = "#9CCDE8",
+    alpha     = 0.45,
+    linewidth = 0
+  ) +
+  
+
+  geom_line(
+    data = full_curves_long,
+    aes(x = Temperature, y = IRR, group = replication),
+    color = "#2E86AB", alpha = spaghetti_alpha, linewidth = 0.3,
+    show.legend = FALSE
+  ) +
+  
+  # Layer 3: 中位数线
+  geom_line(
+    data = fan_bands,
+    aes(x = Temperature, y = median, color = "Median"),
+    linewidth = 1.2
+  ) +
+  
+  # Layer 4: 95% CI 虚线
+  geom_line(
+    data = ci95_long,
+    aes(x = Temperature, y = IRR, group = bound, color = ci_label),
+    linewidth = 0.6, linetype = "dashed"
+  ) +
+  
+  # Layer 5: 参考线（不进图例）
+  geom_hline(yintercept = 1,
+             linetype = "dashed", color = "black", linewidth = 0.5) +
+  geom_vline(xintercept = reference_temp,
+             color = "gray30", linewidth = 0.8) +
+  geom_vline(xintercept = c(temp_p1_plot, temp_p99_plot),
+             color = "gray60", linetype = "dotted") +
+  
+  # 唯一 color scale → 唯一图例
+  scale_color_manual(
+    name   = "Bootstrap\nInterval",
+    values = c("90% CI" = "#9CCDE8",
+               "95% CI" = "#0B3D5C",
+               "Median" = "#0B3D5C"),
+    breaks = c("90% CI", "95% CI", "Median"),
+    guide  = guide_legend(
+      override.aes = list(
+        fill      = c("#9CCDE8", NA,       NA),
+        alpha     = c(0.6,       1,        1),
+        linewidth = c(0,         0.6,      1.2),
+        linetype  = c("blank",   "dashed", "solid")
+      )
+    )
+  ) +
+  
+  coord_cartesian(ylim = c(0, quantile(full_curves_long$IRR, 0.99))) +
+  
+  labs(
+    title    = "All Bootstrap IRR(T) Curves with 90% CI Background (Centered Model, Health-Filtered)",
+    subtitle = sprintf(
+      "%d replications retained after excluding %d for numerical instability (not curve shape).\nSolid blue band = 90%% CI (5th\u201395th percentile); dashed lines = 95%% CI (2.5th\u201397.5th percentile); dark line = pointwise median",
+      n_replications, n_failed_total),
+    x       = "Mean Temperature (\u00b0C)",
+    y       = "Incidence Rate Ratio (IRR)",
+    caption = "Each thin blue line is one bootstrap replication\u2019s full IRR(T) curve, after numerical-health filtering.\nDotted vertical lines = P1/P99 of observed temperature (sparse-data tails beyond these lines)."
+  ) +
+  
+  theme_minimal(base_size = 15) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 16),
+    plot.subtitle    = element_text(size = 11, color = "gray40"),
+    plot.caption     = element_text(size = 9,  color = "gray50"),
+    axis.title       = element_text(size = 16, face = "bold"),
+    axis.text        = element_text(size = 14),
+    legend.title     = element_text(size = 14),
+    legend.text      = element_text(size = 13),
+    legend.position  = "right",
+    # ★ plot.margin 右侧留空与下图色条对齐
+    plot.margin      = margin(10, 80, 0, 10)
+  )
+
+
+
+if (!exists("prob_df")) {
+  if (exists("irr_matrix_exp") && exists("temp_seq_boot")) {
+    prob_protect <- colMeans(irr_matrix_exp < 1, na.rm = TRUE)
+    prob_df <- data.frame(Temperature = temp_seq_boot,
+                          prob_protect = prob_protect)
+  } else {
+    stop("`prob_df` not found.")
+  }
+}
+
+temp_p1_use  <- if (exists("temp_p1_plot"))  temp_p1_plot  else
+  if (exists("temp_p1_boot"))   temp_p1_boot  else
+    quantile(prob_df$Temperature, 0.01)
+
+temp_p99_use <- if (exists("temp_p99_plot")) temp_p99_plot else
+  if (exists("temp_p99_boot"))  temp_p99_boot else
+    quantile(prob_df$Temperature, 0.99)
+
+
+y_floor     <- 0.88
+y_ceiling   <- 1.01
+fill_limits <- c(y_floor, 1.00)
+
+x_min_temp <- min(prob_df$Temperature)
+x_max_temp <- max(prob_df$Temperature)
+
+diverging_stops <- c("#358CCA", "#C8D2DB", "#FAEEE4", "#F57D23", "#AA0707")
+palette_ramp    <- colorRamp(diverging_stops, space = "Lab")
+
+value_to_base_rgb <- function(value) {
+  norm <- (value - fill_limits[1]) / diff(fill_limits)
+  norm <- pmin(pmax(norm, 0), 1)
+  palette_ramp(norm)
+}
+rgb_to_hex <- function(rgb_mat) {
+  rgb(rgb_mat[, 1], rgb_mat[, 2], rgb_mat[, 3], maxColorValue = 255)
+}
+blend_to_white <- function(rgb_mat, amount) {
+  amount <- pmin(pmax(amount, 0), 1)
+  rgb_mat * (1 - amount) + 255 * amount
+}
+
+n_sub_per_col   <- 40
+fade_start_frac <- 0.5
+strip_width     <- diff(prob_df$Temperature)[1]
+
+build_gradient_strips <- function(df, n_sub, fade_start) {
+  out <- vector("list", nrow(df))
+  for (i in seq_len(nrow(df))) {
+    temp   <- df$Temperature[i]
+    val    <- df$prob_protect[i]
+    height <- val - y_floor
+    
+    edges       <- seq(0, 1, length.out = n_sub + 1)
+    top_frac    <- edges[-(n_sub + 1)]
+    bottom_frac <- edges[-1]
+    mid_frac    <- (top_frac + bottom_frac) / 2
+    
+    fade_amt <- ifelse(mid_frac <= fade_start, 0,
+                       (mid_frac - fade_start) / (1 - fade_start))
+    
+    base_rgb   <- value_to_base_rgb(val)
+    base_rgb_m <- matrix(base_rgb, nrow = n_sub, ncol = 3, byrow = TRUE)
+    blended    <- blend_to_white(base_rgb_m, fade_amt)
+    
+    out[[i]] <- data.frame(
+      xmin       = temp - strip_width / 2,
+      xmax       = temp + strip_width / 2,
+      ymin       = val - bottom_frac * height,
+      ymax       = val - top_frac    * height,
+      fill_color = rgb_to_hex(blended)
+    )
+  }
+  dplyr::bind_rows(out)
+}
+
+cat(sprintf("Building gradient strips: %d x %d = %d rectangles...\n",
+            nrow(prob_df), n_sub_per_col, nrow(prob_df) * n_sub_per_col))
+strips_fine <- build_gradient_strips(prob_df, n_sub_per_col, fade_start_frac)
+
+
+curve_rgb <- value_to_base_rgb(prob_df$prob_protect)
+n_pts     <- nrow(prob_df)
+
+curve_segments <- data.frame(
+  x         = prob_df$Temperature[-n_pts],
+  y         = prob_df$prob_protect[-n_pts],
+  xend      = prob_df$Temperature[-1],
+  yend      = prob_df$prob_protect[-1],
+  seg_color = rgb_to_hex(
+    (curve_rgb[-n_pts, , drop = FALSE] + curve_rgb[-1, , drop = FALSE]) / 2
+  )
+)
+
+
+legend_n    <- 200
+legend_vals <- seq(fill_limits[2], fill_limits[1], length.out = legend_n)
+legend_hex  <- rgb_to_hex(value_to_base_rgb(legend_vals))
+
+x_range   <- range(prob_df$Temperature)
+x_span    <- diff(x_range)
+legend_x0 <- x_range[2] + x_span * 0.038
+legend_x1 <- x_range[2] + x_span * 0.075
+
+legend_edges <- seq(1.00, y_floor, length.out = legend_n + 1)
+
+legend_df <- data.frame(
+  xmin       = legend_x0,
+  xmax       = legend_x1,
+  ymin       = legend_edges[-1],
+  ymax       = legend_edges[-(legend_n + 1)],
+  fill_color = legend_hex
+)
+
+legend_tick_vals   <- seq(0.88, 1.00, by = 0.02)
+legend_tick_labels <- paste0(round(100 * legend_tick_vals), "%")
+
+cat("\n=== Building Probability of Protection Plot ===\n")
+
+y_breaks       <- seq(0.88, 1.00, by = 0.02)
+y_break_labels <- paste0(round(100 * y_breaks), "%")
+
+p_prob <- ggplot() +
+  
+  geom_rect(
+    data = strips_fine,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = fill_color),
+    alpha = 0.70
+  ) +
+  
+  geom_segment(
+    data = curve_segments,
+    aes(x = x, y = y, xend = xend, yend = yend, color = seg_color),
+    linewidth = 1.4, lineend = "round"
+  ) +
+  
+  annotate("segment", x = x_min_temp, xend = x_max_temp,
+           y = 0.90, yend = 0.90,
+           linetype = "dotted", color = "gray40", linewidth = 0.5) +
+  annotate("segment", x = x_min_temp, xend = x_max_temp,
+           y = 0.95, yend = 0.95,
+           linetype = "dotted", color = "gray40", linewidth = 0.5) +
+  annotate("segment", x = x_min_temp, xend = x_max_temp,
+           y = 1.00, yend = 1.00,
+           linetype = "dashed", color = "gray25", linewidth = 0.5) +
+  
+  geom_vline(xintercept = reference_temp,
+             color = "gray20", linewidth = 0.8) +
+  geom_vline(xintercept = c(temp_p1_use, temp_p99_use),
+             color = "gray55", linetype = "dotted", linewidth = 0.5) +
+  
+  geom_rect(
+    data = legend_df,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = fill_color)
+  ) +
+  annotate("text",
+           x     = legend_x1 + x_span * 0.012,
+           y     = legend_tick_vals,
+           label = legend_tick_labels,
+           hjust = 0, size = 5, color = "gray25") +
+  
+  scale_fill_identity() +
+  scale_color_identity() +
+  
+  scale_y_continuous(
+    name   = "P(IRR < 1)",
+    limits = c(y_floor, y_ceiling),
+    breaks = y_breaks,
+    labels = y_break_labels,
+    expand = c(0, 0)
+  ) +
+  
+  scale_x_continuous(
+    name   = "Mean Temperature (\u00b0C)",
+    expand = expansion(mult = c(0.01, 0.13))
+  ) +
+  
+  coord_cartesian(clip = "off") +
+  labs(title = NULL, subtitle = NULL, caption = NULL) +
+  
+  theme_minimal(base_size = 15) +
+  theme(
+    axis.title         = element_text(size = 16, face = "bold"),
+    axis.text          = element_text(size = 14),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position    = "none",
+    # ★ 上侧 margin = 0 紧贴上图，右侧留足色条空间
+    plot.margin        = margin(0, 80, 10, 10)
+  )
+
+
+
+
+cat("\n=== Combining plots with patchwork ===\n")
+
+combined <- p_spaghetti / p_prob +
+  plot_layout(heights = c(1, 1))
+ggsave(
+  file.path(output_folder_plot, "IRR_bootstrap_spaghetti_plot_centered_with_90CI.png"),
+  plot = p_spaghetti, width = 12, height = 7, dpi = 300
+)
+cat("Spaghetti plot saved.\n")
+
+ggsave(
+  file.path(output_folder_plot, "IRR_probability_of_protection_curve_REDWHITEBLUE_v3.png"),
+  plot = p_prob, width = 12, height = 7, dpi = 300
+)
+cat("Probability plot saved.\n")
+
+
+ggsave(
+  file.path(output_folder_plot, "IRR_combined_aligned.png"),
+  plot   = combined,
+  width  = 12,
+  height = 14,   
+  dpi    = 300
+)
+cat("Combined aligned plot saved to:\n  ",
+    file.path(output_folder_plot, "IRR_combined_aligned.png"), "\n")
+
+cat("\n======= Done =======\n")

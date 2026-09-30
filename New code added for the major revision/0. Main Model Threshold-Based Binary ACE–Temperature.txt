@@ -1,0 +1,1020 @@
+============================================================================
+# 1. Environment Setup and Data Loading
+# ============================================================================
+# Load required R packages
+library(fixest)        # Core package for fixed effects models
+library(data.table)    # Efficient data processing
+library(readr)         # Read CSV files
+library(writexl)       # Export to Excel
+library(broom)         # Model result tidying
+library(dplyr)         # Data manipulation
+library(ggplot2)       # Data visualization
+library(openxlsx)      # Advanced Excel operations
+library(scales)        # Data scale formatting
+
+# Set working directory and data path
+data_path <- "C:/Users/a1230/Desktop/基孔肯雅热完整/merged_result_final.csv"
+
+# Read data
+cat("Reading data...\n")
+data <- fread(data_path, encoding = "UTF-8")
+
+# Check data structure
+cat("Data dimensions:", dim(data), "\n")
+cat("Column names:\n")
+print(names(data))
+cat("\nFirst few rows:\n")
+print(head(data))
+
+
+# ============================================================================
+# 2. Data Preprocessing
+# ============================================================================
+cat("\n======= 2. Data Preprocessing =======\n")
+
+# Basic variable transformation
+data[, `:=`(
+  cityid = as.factor(cityid),
+  year = as.integer(year),
+  month = as.integer(month),
+  year_month = as.factor(paste0(year, "_", sprintf("%02d", month)))
+)]
+
+# Rename dependent variable
+setnames(data, "Y", "cases")
+
+# Check dependent variable
+cat("Dependent variable (cases) statistics:\n")
+print(summary(data$cases))
+cat("Number of observations with cases = 0:", sum(data$cases == 0, na.rm = TRUE), "\n")
+cat("Number of observations with cases > 0:", sum(data$cases > 0, na.rm = TRUE), "\n")
+
+# Process population variable as exposure
+data[total_population <= 0 | is.na(total_population), total_population := 1]
+data[, log_population := log(total_population)]
+cat("Created log population variable as exposure term\n")
+population_available <- TRUE
+
+# Process population density
+data[, log_pop_density := log(mean_population_density + 1)]
+cat("Created log population density variable\n")
+pop_density_available <- TRUE
+
+# Process land use variables
+land_use_vars <- c('forest', 'farming', 'urban')
+land_use_available <- c()
+for(var in land_use_vars) {
+  if(var %in% names(data)) {
+    data[is.na(get(var)) | get(var) < 0, (var) := 0]
+    land_use_available <- c(land_use_available, var)
+    cat(sprintf("Processed land use variable: %s\n", var))
+  } else {
+    cat(sprintf("Warning: Land use variable %s not found\n", var))
+  }
+}
+
+# Rename medical resilience variables
+setnames(data, 
+         old = c('ACE', 'Infection Control', 'Epidemiological Investigation', 'Disease Notification', 'Vector Control'),
+         new = c('ACE_density', 'Infection_Control', 'Epi_Investigation', 'Disease_Notification', 'Vector_Control'))
+
+# Create surveillance resilience index
+data[, Surveillance_Index := (Epi_Investigation + Disease_Notification) / 2]
+cat("Created Surveillance Resilience Index (Surveillance_Index)\n")
+
+# Standardize selected medical resilience variables
+resilience_vars_to_std <- c('Infection_Control', 'Surveillance_Index', 'Vector_Control')
+for(var in resilience_vars_to_std) {
+  var_std <- paste0(var, "_std")
+  data[, (var_std) := scale(get(var))[,1]]
+  cat(sprintf("Created standardized resilience variable: %s\n", var_std))
+}
+
+# Process ACE variable (continuous) and create binary classification
+if("ACE_density" %in% names(data)) {
+  data[, ACE_density := as.numeric(ACE_density)]
+  data[is.na(ACE_density) | ACE_density < 0, ACE_density := 0]
+  
+  ace_cutoff <- 9.729
+  data[, ACE_binary := factor(ifelse(ACE_density >= ace_cutoff, "High_ACE", "Low_ACE"),
+                              levels = c("Low_ACE", "High_ACE"))]
+  
+  cat("Processed ACE variable (continuous and binary)\n")
+  cat("  ACE classification threshold (fixed value):", ace_cutoff, "\n")
+  print(table(data$ACE_binary))
+  ACE_available <- TRUE
+} else {
+  cat("Warning: ACE variable not found\n")
+  ACE_available <- FALSE
+}
+
+# Create temperature-related derived variables
+data[, temp_range := temp_max_mean - temp_min_mean]
+data[, temperature_sq := temperature_mean^2]
+
+# Create Temperature × ACE binary interaction terms
+if(ACE_available) {
+  data[, temp_low_ace := ifelse(ACE_binary == "Low_ACE", temperature_mean, 0)]
+  data[, temp_high_ace := ifelse(ACE_binary == "High_ACE", temperature_mean, 0)]
+  data[, temp_sq_low_ace := ifelse(ACE_binary == "Low_ACE", temperature_sq, 0)]
+  data[, temp_sq_high_ace := ifelse(ACE_binary == "High_ACE", temperature_sq, 0)]
+  cat("Created Temperature × ACE binary interaction terms (for Model 4)\n")
+}
+
+# Remove missing values
+required_vars <- c("cases", "cityid", "year", "month", "humidity_mean", "pressure_mean", 
+                   "temperature_mean", "wind_speed_mean", "ACE_density",
+                   land_use_available)
+data_clean <- data[complete.cases(data[, ..required_vars])]
+cat("Data dimensions after cleaning:", dim(data_clean), "\n")
+
+
+# ============================================================================
+# 3. Descriptive Statistics
+# ============================================================================
+cat("\n======= 3. Descriptive Statistics =======\n")
+main_vars <- c("cases", "humidity_mean", "pressure_mean", "rainfall_sum", 
+               "temp_max_mean", "temp_min_mean", "temperature_mean", 
+               "wind_speed_mean", "total_population", "mean_population_density",
+               "ACE_density", land_use_available)
+
+desc_stats <- data_clean[, lapply(.SD, function(x) {
+  c(Mean = mean(x, na.rm = TRUE), Median = median(x, na.rm = TRUE),
+    SD = sd(x, na.rm = TRUE), Min = min(x, na.rm = TRUE), Max = max(x, na.rm = TRUE))
+}), .SDcols = intersect(main_vars, names(data_clean))]
+print(desc_stats)
+
+
+# ============================================================================
+# 4. Model Construction (Complete framework of 5 models)
+# ============================================================================
+
+# --- Model 1: Basic meteorological model ---
+cat("\n======= Model 1: Basic Meteorological Variables + Rainfall =======\n")
+model1_vars <- c("humidity_mean", "pressure_mean", "temperature_mean", 
+                 "wind_speed_mean", "temp_range", "temperature_sq", "rainfall_sum")
+model1_formula <- as.formula(paste("cases ~", paste(model1_vars, collapse = " + "), "| cityid + year_month"))
+model1 <- fepois(model1_formula, offset = ~log_population, data = data_clean)
+print(summary(model1))
+
+# --- Model 2: Add socioeconomic and land use variables ---
+cat("\n======= Model 2: Add Socioeconomic and Land Use Variables =======\n")
+model2_vars <- c(model1_vars, "log_pop_density", land_use_available)
+model2_formula <- as.formula(paste("cases ~", paste(model2_vars, collapse = " + "), "| cityid + year_month"))
+model2 <- fepois(model2_formula, offset = ~log_population, data = data_clean)
+print(summary(model2))
+
+# --- Model 3: Add medical resource variables (ACE continuous) ---
+cat("\n======= Model 3: Add Medical Resource Variables (ACE Continuous) =======\n")
+model3_vars <- model2_vars
+added_vars_m3 <- c()
+if(ACE_available) { 
+  model3_vars <- c(model3_vars, "ACE_density", "Surveillance_Index_std", "Vector_Control_std")
+  added_vars_m3 <- c(added_vars_m3, "ACE_density", "Surveillance_Index_std", "Vector_Control_std")
+}
+
+if(length(added_vars_m3) > 0) {
+  model3_formula <- as.formula(paste("cases ~", paste(model3_vars, collapse = " + "), "| cityid + year_month"))
+  model3 <- fepois(model3_formula, offset = ~log_population, data = data_clean)
+  print(summary(model3))
+  model3_available <- TRUE
+} else {
+  model3 <- NULL; model3_available <- FALSE
+  cat("Medical resource variables unavailable, skipping Model 3\n")
+}
+
+# --- Model 4: Interaction effects between ACE binary and temperature ---
+cat("\n======= Model 4: ACE Binary × Temperature Interaction Effects =======\n")
+if(ACE_available) {
+  base_vars_m4 <- model3_vars[!model3_vars %in% c("temperature_mean", "temperature_sq", "ACE_density")]
+  model4_vars <- c(base_vars_m4, "ACE_binary", "temp_low_ace", "temp_high_ace", "temp_sq_low_ace", "temp_sq_high_ace")
+  
+  model4_formula <- as.formula(paste("cases ~", paste(model4_vars, collapse = " + "), "| cityid + year_month"))
+  model4 <- fepois(model4_formula, offset = ~log_population, data = data_clean)
+  print(summary(model4))
+  model4_available <- TRUE
+} else {
+  model4 <- NULL; model4_available <- FALSE
+  cat("ACE variable unavailable, skipping Model 4\n")
+}
+
+# --- Model 5: ACE binary main effects model ---
+cat("\n======= Model 5: ACE Binary Main Effects =======\n")
+if(ACE_available) {
+  model5_vars <- model2_vars
+  added_vars_m5 <- c()
+  if(ACE_available) { 
+    model5_vars <- c(model5_vars, "ACE_binary", "Surveillance_Index_std", "Vector_Control_std")
+    added_vars_m5 <- c(added_vars_m5, "ACE_binary", "Surveillance_Index_std", "Vector_Control_std")
+  }
+  
+  model5_formula <- as.formula(paste("cases ~", paste(model5_vars, collapse = " + "), "| cityid + year_month"))
+  model5 <- fepois(model5_formula, offset = ~log_population, data = data_clean)
+  print(summary(model5))
+  model5_available <- TRUE
+} else {
+  model5 <- NULL; model5_available <- FALSE
+  cat("ACE variable unavailable, skipping Model 5\n")
+}
+
+
+# ============================================================================
+# 5. Model Comparison
+# ============================================================================
+cat("\n======= 5. Model Comparison =======\n")
+models_list <- list()
+if(exists("model1") && !is.null(model1)) models_list$Model1 = model1
+if(exists("model2") && !is.null(model2)) models_list$Model2 = model2
+if(model3_available) models_list$Model3 = model3
+if(model4_available) models_list$Model4 = model4
+if(model5_available) models_list$Model5 = model5
+
+if(length(models_list) > 1) {
+  comparison_etable <- etable(models_list, 
+                              title = "Chikungunya Fever Poisson Fixed Effects Model Comparison (ACE Version)",
+                              digits = 4,
+                              se.below = TRUE)
+  print(comparison_etable)
+} else {
+  cat("Only one model available, cannot compare\n")
+}
+
+
+# ============================================================================
+# 6. Academic Format Table Export
+# ============================================================================
+create_simple_academic_table <- function(models_list, filename = "chikungunya_models_table.xlsx") {
+  wb <- createWorkbook()
+  addWorksheet(wb, "Model Comparison")
+  
+  model_names <- names(models_list)
+  n_models <- length(models_list)
+  
+  header_style <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "center", valign = "center", textDecoration = "bold")
+  var_style <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "left", valign = "center")
+  coef_style <- createStyle(fontSize = 11, fontName = "Times New Roman", halign = "center", valign = "center")
+  
+  current_row <- 1
+  writeData(wb, sheet = 1, x = "", startCol = 1, startRow = current_row)
+  for(i in 1:n_models) {
+    writeData(wb, sheet = 1, x = model_names[i], startCol = i + 1, startRow = current_row)
+    addStyle(wb, sheet = 1, header_style, rows = current_row, cols = i + 1)
+  }
+  current_row <- current_row + 1
+  
+  writeData(wb, sheet = 1, x = "Dependent Var.", startCol = 1, startRow = current_row)
+  addStyle(wb, sheet = 1, var_style, rows = current_row, cols = 1)
+  for(i in 1:n_models) {
+    writeData(wb, sheet = 1, x = "cases", startCol = i + 1, startRow = current_row)
+    addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = i + 1)
+  }
+  current_row <- current_row + 2
+  
+  var_order <- c("humidity_mean", "pressure_mean", "temperature_mean", "wind_speed_mean", 
+                 "temp_range", "temperature_sq", "rainfall_sum", "log_pop_density", 
+                 "forest", "farming", "urban", "ACE_density", "Surveillance_Index_std", "Vector_Control_std",
+                 "ACE_binaryHigh_ACE", "temp_low_ace", "temp_high_ace", "temp_sq_low_ace", "temp_sq_high_ace")
+  
+  all_vars <- unique(unlist(lapply(models_list, function(x) names(coef(x)))))
+  ordered_vars <- var_order[var_order %in% all_vars]
+  remaining_vars <- all_vars[!all_vars %in% var_order]
+  final_vars <- c(ordered_vars, remaining_vars)
+  
+  for(var in final_vars) {
+    writeData(wb, sheet = 1, x = var, startCol = 1, startRow = current_row)
+    addStyle(wb, sheet = 1, var_style, rows = current_row, cols = 1)
+    
+    for(j in 1:n_models) {
+      model <- models_list[[j]]
+      if(var %in% names(coef(model))) {
+        coef_val <- coef(model)[var]
+        se_val <- se(model)[var]
+        p_val <- 2 * (1 - pnorm(abs(coef_val / se_val)))
+        sig_mark <- ifelse(p_val < 0.001, "***", ifelse(p_val < 0.01, "**", ifelse(p_val < 0.05, "*", ifelse(p_val < 0.1, ".", ""))))
+        coef_text <- sprintf("%.4f%s", coef_val, sig_mark)
+        writeData(wb, sheet = 1, x = coef_text, startCol = j + 1, startRow = current_row)
+        addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1)
+      }
+    }
+    current_row <- current_row + 1
+    
+    for(j in 1:n_models) {
+      if(var %in% names(coef(models_list[[j]]))) {
+        se_val <- se(models_list[[j]])[var]
+        se_text <- sprintf("(%.4f)", se_val)
+        writeData(wb, sheet = 1, x = se_text, startCol = j + 1, startRow = current_row)
+        addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1)
+      }
+    }
+    current_row <- current_row + 1
+  }
+  
+  current_row <- current_row + 1
+  writeData(wb, sheet = 1, x = "Fixed-Effects:", startCol = 1, startRow = current_row); current_row <- current_row + 1
+  writeData(wb, sheet = 1, x = "cityid", startCol = 1, startRow = current_row)
+  for(j in 1:n_models) { writeData(wb, sheet = 1, x = "Yes", startCol = j + 1, startRow = current_row); addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1) }; current_row <- current_row + 1
+  writeData(wb, sheet = 1, x = "year_month", startCol = 1, startRow = current_row)
+  for(j in 1:n_models) { writeData(wb, sheet = 1, x = "Yes", startCol = j + 1, startRow = current_row); addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1) }; current_row <- current_row + 2
+  
+  writeData(wb, sheet = 1, x = "Observations", startCol = 1, startRow = current_row)
+  for(j in 1:n_models) { writeData(wb, sheet = 1, x = format(nobs(models_list[[j]]), big.mark = ","), startCol = j + 1, startRow = current_row); addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1) }; current_row <- current_row + 1
+  writeData(wb, sheet = 1, x = "Pseudo R2", startCol = 1, startRow = current_row)
+  for(j in 1:n_models) { writeData(wb, sheet = 1, x = sprintf("%.5f", models_list[[j]]$pseudo_r2), startCol = j + 1, startRow = current_row); addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1) }; current_row <- current_row + 1
+  writeData(wb, sheet = 1, x = "BIC", startCol = 1, startRow = current_row)
+  for(j in 1:n_models) { writeData(wb, sheet = 1, x = format(round(BIC(models_list[[j]]), 1), big.mark = ","), startCol = j + 1, startRow = current_row); addStyle(wb, sheet = 1, coef_style, rows = current_row, cols = j + 1) }; current_row <- current_row + 2
+  
+  writeData(wb, sheet = 1, x = "Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1", startCol = 1, startRow = current_row)
+  
+  setColWidths(wb, sheet = 1, cols = 1, widths = 22)
+  setColWidths(wb, sheet = 1, cols = 2:(n_models + 1), widths = 14)
+  
+  saveWorkbook(wb, filename, overwrite = TRUE)
+  cat("Academic format table saved to:", filename, "\n")
+  return(wb)
+}
+
+output_folder <- "C:/Users/a1230/Desktop/file"
+if(!dir.exists(output_folder)) { dir.create(output_folder, recursive = TRUE) }
+
+if(exists("models_list") && length(models_list) > 1) {
+  output_file <- file.path(output_folder, "Chikungunya_Model_Comparison_ACE_Version.xlsx")
+  create_simple_academic_table(models_list, output_file)
+}
+
+
+# ============================================================================
+# 7. Thematic Analysis
+# ============================================================================
+
+# --- 7.1 Model 3 vs Model 5 Comparative Analysis ---
+cat("\n======= 7.1 Model 3 vs Model 5 Comparative Analysis =======\n")
+if(model3_available && model5_available) {
+  cat("Key difference between Model 3 and Model 5: Usage of ACE variable\n")
+  cat("- Model 3: Uses ACE_density (continuous)\n")
+  cat("- Model 5: Uses ACE_binary (binary classification)\n\n")
+  
+  aic3 <- AIC(model3); aic5 <- AIC(model5)
+  bic3 <- BIC(model3); bic5 <- BIC(model5)
+  
+  cat(sprintf("- Model 3 AIC: %.0f, BIC: %.0f\n", aic3, bic3))
+  cat(sprintf("- Model 5 AIC: %.0f, BIC: %.0f\n", aic5, bic5))
+  cat(sprintf("- AIC difference: %.0f (%s)\n", aic5 - aic3, ifelse(aic5 < aic3, "Model 5 better", "Model 3 better")))
+  cat(sprintf("- BIC difference: %.0f (%s)\n", bic5 - bic3, ifelse(bic5 < bic3, "Model 5 better", "Model 3 better")))
+}
+
+# --- 7.2 Land Use Variable Effects Analysis ---
+if(length(land_use_available) > 0) {
+  cat("\n======= 7.2 Land Use Variable Effects Analysis =======\n")
+  final_model <- models_list[[which.min(sapply(models_list, AIC))]]
+  final_coef <- coef(final_model)
+  
+  cat(sprintf("Land use variable effects (based on best model %s):\n", names(models_list)[which.min(sapply(models_list, AIC))]))
+  for(var in land_use_available) {
+    if(var %in% names(final_coef)) {
+      coef_val <- final_coef[var]
+      irr_val <- exp(coef_val)
+      percent_change <- (irr_val - 1) * 100
+      cat(sprintf("- %s: Coefficient=%.4f, IRR=%.4f, Incidence rate change=%.2f%%\n", var, coef_val, irr_val, percent_change))
+    }
+  }
+}
+
+
+# ============================================================================
+# 7.3 ACE × Temperature Interaction: Absolute Risk Analysis & Visualization (Corrected Version - Y-axis Calibrated)
+# ============================================================================
+
+cat("\n======= 7.3 ACE × Temperature Interaction Absolute Risk Analysis (Corrected Version) =======\n")
+
+# Helper function: Add transparency
+add.alpha <- function(col, alpha=1) {
+  apply(sapply(col, col2rgb)/255, 2, 
+        function(x) rgb(x[1], x[2], x[3], alpha))
+}
+
+# Select model with interaction terms
+preferred_model_interaction <- model4
+model_name <- "Model 4 (Interaction)"
+
+if(!is.null(preferred_model_interaction)) {
+  
+  # ========== Step 1: Extract coefficients and calculate peak temperatures ==========
+  cat("\n=== Step 1: Extract Model Coefficients ===\n")
+  coefs <- coef(preferred_model_interaction)
+  
+  # Print key coefficients
+  cat("\nKey coefficients:\n")
+  cat(sprintf("  Low ACE group - Temperature linear term: %.4f\n", coefs["temp_low_ace"]))
+  cat(sprintf("  Low ACE group - Temperature squared term: %.4f\n", coefs["temp_sq_low_ace"]))
+  cat(sprintf("  High ACE group - Temperature linear term: %.4f\n", coefs["temp_high_ace"]))
+  cat(sprintf("  High ACE group - Temperature squared term: %.4f\n", coefs["temp_sq_high_ace"]))
+  cat(sprintf("  High ACE main effect: %.4f\n", coefs["ACE_binaryHigh_ACE"]))
+  
+  # Define log risk functions for high and low ACE groups (excluding fixed effects)
+  log_risk_low_ace <- function(temp) { 
+    coefs["temp_low_ace"] * temp + coefs["temp_sq_low_ace"] * temp^2 
+  }
+  
+  log_risk_high_ace <- function(temp) { 
+    coefs["temp_high_ace"] * temp + coefs["temp_sq_high_ace"] * temp^2 
+  }
+  
+  # Define absolute risk functions (exponentiated)
+  risk_low_ace <- function(temp) { 
+    exp(log_risk_low_ace(temp))
+  }
+  
+  risk_high_ace <- function(temp) { 
+    exp(log_risk_high_ace(temp) + coefs["ACE_binaryHigh_ACE"])
+  }
+  
+  # Calculate peak temperatures
+  peak_temp_low <- -coefs["temp_low_ace"] / (2 * coefs["temp_sq_low_ace"])
+  peak_temp_high <- -coefs["temp_high_ace"] / (2 * coefs["temp_sq_high_ace"])
+  
+  cat("\nRisk peak temperatures:\n")
+  cat(sprintf("  Low ACE group: %.2f°C\n", peak_temp_low))
+  cat(sprintf("  High ACE group: %.2f°C\n", peak_temp_high))
+  
+  
+  # ========== Step 2: Calculate absolute incidence risk (Corrected version - Using reference temperature anchoring) ==========
+  cat("\n=== Step 2: Calculate Absolute Incidence Risk (Corrected Version) ===\n")
+  
+  # Set reference temperature (consistent with simple temperature model)
+  reference_temp <- 18.0  # Modified: Use 18°C as reference temperature
+  cat("Reference temperature set to:", reference_temp, "°C\n")
+  
+  # Create temperature sequence
+  temp_seq <- seq(min(data_clean$temperature_mean), 
+                  max(data_clean$temperature_mean), 
+                  length.out = 100)
+  
+  # Calculate standard scenario (all control variables fixed at mean values)
+  cat("Setting standard scenario (control variables fixed at sample means):\n")
+  
+  # Get mean values of all control variables
+  control_vars <- c("humidity_mean", "pressure_mean", "wind_speed_mean", 
+                    "temp_range", "rainfall_sum", "log_pop_density", 
+                    "forest", "farming", "urban", 
+                    "Surveillance_Index_std", "Vector_Control_std")
+  
+  # Initialize linear predictions (temperature terms only)
+  linear_pred_low <- sapply(temp_seq, log_risk_low_ace)
+  linear_pred_high <- sapply(temp_seq, log_risk_high_ace)
+  
+  # Add ACE main effect to high ACE group
+  linear_pred_high <- linear_pred_high + coefs["ACE_binaryHigh_ACE"]
+  
+  # Add contributions from other control variables
+  for(var in control_vars) {
+    if(var %in% names(coefs) && var %in% names(data_clean)) {
+      mean_val <- mean(data_clean[[var]], na.rm = TRUE)
+      linear_pred_low <- linear_pred_low + coefs[var] * mean_val
+      linear_pred_high <- linear_pred_high + coefs[var] * mean_val
+      cat(sprintf("  %s fixed at mean: %.3f\n", var, mean_val))
+    }
+  }
+  
+  # [Key Correction] Use predicted value at reference temperature (18°C) as anchor point
+  cat("\n=== Baseline Adjustment (Using Reference Temperature Anchoring) ===\n")
+  
+  # Calculate observed average incidence rate (per 100,000 person-months)
+  if("cases" %in% names(data_clean) && "log_population" %in% names(data_clean)) {
+    observed_rate <- mean(data_clean$cases / exp(data_clean$log_population) * 100000, 
+                          na.rm = TRUE)
+    cat(sprintf("Observed average incidence rate: %.2f cases/100,000 person-months\n", observed_rate))
+    
+    # Find index corresponding to reference temperature
+    ref_idx <- which.min(abs(temp_seq - reference_temp))
+    cat(sprintf("Reference temperature %.1f°C index in temperature sequence: %d\n", reference_temp, ref_idx))
+    
+    # [Correction point] Use predicted value at reference temperature to adjust baseline
+    # Assume that at reference temperature, low ACE group risk approximates observed average
+    baseline_adjustment <- log(observed_rate) - linear_pred_low[ref_idx]
+    
+    cat(sprintf("Linear prediction value for low ACE group at reference temperature: %.4f\n", linear_pred_low[ref_idx]))
+    cat(sprintf("Baseline adjustment amount: %.4f\n", baseline_adjustment))
+    
+    # Adjusted absolute incidence rates
+    absolute_rate_low <- exp(linear_pred_low + baseline_adjustment)
+    absolute_rate_high <- exp(linear_pred_high + baseline_adjustment)
+    
+    # Verify risk values at reference temperature
+    cat(sprintf("\nIncidence rates at reference temperature (%.1f°C):\n", reference_temp))
+    cat(sprintf("  Low ACE group: %.2f cases/100,000 person-months\n", absolute_rate_low[ref_idx]))
+    cat(sprintf("  High ACE group: %.2f cases/100,000 person-months\n", absolute_rate_high[ref_idx]))
+    
+    y_label <- "Incidence Rate (cases/100,000 person-months)"
+    
+  } else {
+    # If no population data, use relative scale
+    absolute_rate_low <- exp(linear_pred_low)
+    absolute_rate_high <- exp(linear_pred_high)
+    y_label <- "Relative Incidence Rate"
+    cat("\nNote: Using relative scale due to missing population data\n")
+  }
+  
+  
+  # ========== Step 3: Prepare plotting data ==========
+  cat("\n=== Step 3: Prepare Plotting Data ===\n")
+  
+  plot_data <- data.frame(
+    Temperature = rep(temp_seq, 2),
+    Absolute_Rate = c(absolute_rate_low, absolute_rate_high),
+    ACE_Group = rep(c("Low ACE Areas", "High ACE Areas"), each = length(temp_seq))
+  )
+  
+  # Calculate temperature distribution percentiles
+  temp_p1 <- quantile(data_clean$temperature_mean, 0.01, na.rm = TRUE)
+  temp_p99 <- quantile(data_clean$temperature_mean, 0.99, na.rm = TRUE)
+  temp_mean <- mean(data_clean$temperature_mean, na.rm = TRUE)
+  
+  cat(sprintf("Temperature statistics:\n"))
+  cat(sprintf("  Mean temperature: %.1f°C\n", temp_mean))
+  cat(sprintf("  Reference temperature: %.1f°C\n", reference_temp))
+  cat(sprintf("  1%% percentile: %.1f°C\n", temp_p1))
+  cat(sprintf("  99%% percentile: %.1f°C\n", temp_p99))
+  
+  # Output Y-axis range information
+  cat(sprintf("\nY-axis range:\n"))
+  cat(sprintf("  Minimum value: %.2f\n", min(plot_data$Absolute_Rate)))
+  cat(sprintf("  Maximum value: %.2f\n", max(plot_data$Absolute_Rate)))
+  cat(sprintf("  Range fold: %.2f times\n", max(plot_data$Absolute_Rate) / min(plot_data$Absolute_Rate)))
+  
+  
+  # ========== Step 4: Create layered plot (Top: Risk curves, Bottom: Temperature distribution) ==========
+  cat("\n=== Step 4: Create Layered Plot ===\n")
+  
+  # Define color scheme
+  low_ace_color <- "#E74C3C"      # Red - Low ACE
+  high_ace_color <- "#3498DB"     # Blue - High ACE
+  hist_fill_color <- "#99ccee"    # Light blue histogram
+  grid_color <- "#e6e6e6"         # Grid lines
+  text_color <- "#333333"         # Text
+  cold_color <- "#8ecae6"         # Cold end reference line
+  hot_color <- "#ffb5c2"          # Hot end reference line
+  
+  # Create PNG image
+  png_file <- file.path(output_folder, "ACE_Temperature_Absolute_Risk_Distribution_Corrected.png")
+  png(filename = png_file, width = 10, height = 8, units = "in", res = 300)
+  
+  # Set layout (golden ratio)
+  layout(matrix(c(1,2), nrow = 2, byrow = TRUE), heights = c(0.618, 0.382))
+  
+  # === Top plot: Absolute risk curves ===
+  par(mar = c(0, 5, 4, 2), cex.axis = 1.1, cex.lab = 1.2, family = "sans")
+  
+  # Determine Y-axis range
+  y_min <- min(plot_data$Absolute_Rate) * 0.9
+  y_max <- max(plot_data$Absolute_Rate) * 1.1
+  
+  plot(plot_data$Temperature[1:100], plot_data$Absolute_Rate[1:100], 
+       type = 'n', 
+       ylim = c(y_min, y_max),
+       xlim = range(temp_seq),
+       xlab = "", ylab = "", axes = FALSE)
+  
+  # Add grid lines
+  temp_breaks <- pretty(temp_seq, n = 8)
+  y_breaks <- pretty(c(y_min, y_max), n = 6)
+  
+  abline(h = y_breaks, col = grid_color, lty = 3, lwd = 0.8)
+  abline(v = temp_breaks, col = grid_color, lty = 3, lwd = 0.8)
+  
+  # Add temperature reference lines
+  abline(v = reference_temp, col = "gray20", lty = 1, lwd = 2)  # Reference temperature
+  abline(v = temp_p1, col = cold_color, lty = 2, lwd = 1.5)     # 1% percentile
+  abline(v = temp_p99, col = hot_color, lty = 2, lwd = 1.5)     # 99% percentile
+  
+  # Draw risk curves
+  lines(plot_data$Temperature[1:100], plot_data$Absolute_Rate[1:100], 
+        lwd = 2.5, col = low_ace_color)
+  lines(plot_data$Temperature[101:200], plot_data$Absolute_Rate[101:200], 
+        lwd = 2.5, col = high_ace_color, lty = 2)
+  
+  # Add peak markers
+  peak_idx_low <- which.min(abs(temp_seq - peak_temp_low))
+  peak_idx_high <- which.min(abs(temp_seq - peak_temp_high))
+  
+  points(temp_seq[peak_idx_low], absolute_rate_low[peak_idx_low], 
+         col = low_ace_color, pch = 19, cex = 1.5)
+  points(temp_seq[peak_idx_high], absolute_rate_high[peak_idx_high], 
+         col = high_ace_color, pch = 17, cex = 1.5)
+  
+  # Add reference temperature point marker
+  points(reference_temp, absolute_rate_low[ref_idx], 
+         col = "gray20", pch = 19, cex = 1.3)
+  
+  # Add Y-axis
+  axis(2, at = y_breaks, labels = round(y_breaks, 1), 
+       las = 1, col.axis = text_color, col = "gray70")
+  mtext(y_label, side = 2, line = 3.5, cex = 1.2, col = text_color)
+  
+  # Add title
+  main_title <- "Temperature-Absolute Incidence Risk Relationship by ACE Level (Calibrated Version)"
+  mtext(main_title, side = 3, line = 1, cex = 1.5, font = 2, col = text_color)
+  
+  # Add legend - MODIFIED: Changed to "topleft"
+  legend("topleft", 
+         legend = c("Low ACE Areas", "High ACE Areas", sprintf("Reference Temp (%.0f°C)", reference_temp)),
+         col = c(low_ace_color, high_ace_color, "gray20"),
+         lty = c(1, 2, NA), lwd = c(2.5, 2.5, NA),
+         pch = c(NA, NA, 19),
+         bty = "n", cex = 1.1)
+  
+  
+  # === Bottom plot: Temperature distribution histogram ===
+  par(mar = c(4.5, 5, 0.5, 2))
+  
+  # Filter temperature data
+  temp_filtered <- data_clean$temperature_mean[
+    data_clean$temperature_mean >= min(temp_seq) & 
+      data_clean$temperature_mean <= max(temp_seq)
+  ]
+  
+  # Create histogram bins
+  actual_min <- min(temp_filtered, na.rm = TRUE)
+  actual_max <- max(temp_filtered, na.rm = TRUE)
+  hist_breaks <- seq(floor(actual_min), ceiling(actual_max), by = 1)
+  
+  # Create histogram
+  hist_result <- hist(temp_filtered, breaks = hist_breaks, plot = FALSE)
+  hist_percent <- hist_result$counts / sum(hist_result$counts) * 100
+  
+  # Draw histogram background
+  plot(1, 1, type = "n", 
+       xlim = range(temp_seq), 
+       ylim = c(0, max(hist_percent) * 1.2), 
+       xlab = "", ylab = "", axes = FALSE)
+  
+  # Add bars
+  for(i in 1:length(hist_percent)) {
+    rect(hist_breaks[i], 0, hist_breaks[i+1], hist_percent[i], 
+         col = add.alpha(hist_fill_color, 0.7), 
+         border = add.alpha("gray80", 0.5))
+  }
+  
+  # Add X-axis
+  axis(1, at = temp_breaks, labels = temp_breaks, 
+       col.axis = text_color, col = "gray70")
+  mtext("Mean Temperature (°C)", side = 1, line = 3, cex = 1.2, col = text_color)
+  
+  # Add temperature reference lines
+  abline(v = reference_temp, col = "gray20", lty = 1, lwd = 2)  # Reference temperature
+  abline(v = temp_p1, col = cold_color, lty = 2, lwd = 1.5)     # 1% percentile
+  abline(v = temp_p99, col = hot_color, lty = 2, lwd = 1.5)     # 99% percentile
+  
+  # Add Y-axis
+  y_ticks <- pretty(c(0, max(hist_percent)), n = 5)
+  axis(2, at = y_ticks, labels = paste0(format(y_ticks, digits = 1), "%"), 
+       las = 1, col.axis = text_color, col = "gray70")
+  mtext("Sample Distribution\nFrequency (%)", side = 2, line = 2.8, cex = 1.2, col = text_color)
+  
+  # Add statistical annotations
+  text(reference_temp, max(hist_percent) * 0.95, 
+       sprintf("Ref: %.0f°C", reference_temp), 
+       cex = 0.9, col = "gray20", pos = 4)
+  
+  text(temp_p1, max(hist_percent) * 0.75, 
+       sprintf("P1: %.1f°C", temp_p1), 
+       cex = 0.9, col = cold_color)
+  
+  text(temp_p99, max(hist_percent) * 0.75, 
+       sprintf("P99: %.1f°C", temp_p99), 
+       cex = 0.9, col = hot_color)
+  
+  # Add border
+  box(col = "gray70")
+  
+  dev.off()
+  
+  cat("Absolute risk layered plot (calibrated version) saved to:", png_file, "\n")
+  
+  
+  # ========== Step 5: Output key statistical information ==========
+  cat("\n=== Step 5: Key Statistical Information ===\n")
+  
+  # Risk at peak temperatures
+  cat("\nAbsolute incidence rates at peak temperatures:\n")
+  cat(sprintf("  Low ACE group (%.1f°C): %.2f %s\n", 
+              peak_temp_low, absolute_rate_low[peak_idx_low],
+              ifelse(exists("observed_rate"), "cases/100,000 person-months", "relative units")))
+  cat(sprintf("  High ACE group (%.1f°C): %.2f %s\n", 
+              peak_temp_high, absolute_rate_high[peak_idx_high],
+              ifelse(exists("observed_rate"), "cases/100,000 person-months", "relative units")))
+  
+  # Risk comparison
+  cat("\nRisk comparison between groups:\n")
+  cat(sprintf("  Peak risk ratio (High ACE/Low ACE): %.2f\n", 
+              absolute_rate_high[peak_idx_high] / absolute_rate_low[peak_idx_low]))
+  
+  # Risk at different temperature points
+  cat("\nIncidence rates at key temperature points:\n")
+  
+  # Reference temperature
+  cat(sprintf("  Reference temperature (%.1f°C):\n", reference_temp))
+  cat(sprintf("    Low ACE: %.2f, High ACE: %.2f\n", 
+              absolute_rate_low[ref_idx], absolute_rate_high[ref_idx]))
+  
+  # P1 temperature
+  p1_idx <- which.min(abs(temp_seq - temp_p1))
+  cat(sprintf("  1%% percentile temperature (%.1f°C):\n", temp_p1))
+  cat(sprintf("    Low ACE: %.2f, High ACE: %.2f\n", 
+              absolute_rate_low[p1_idx], absolute_rate_high[p1_idx]))
+  
+  # Mean temperature
+  mean_idx <- which.min(abs(temp_seq - temp_mean))
+  cat(sprintf("  Mean temperature (%.1f°C):\n", temp_mean))
+  cat(sprintf("    Low ACE: %.2f, High ACE: %.2f\n", 
+              absolute_rate_low[mean_idx], absolute_rate_high[mean_idx]))
+  
+  # P99 temperature
+  p99_idx <- which.min(abs(temp_seq - temp_p99))
+  cat(sprintf("  99%% percentile temperature (%.1f°C):\n", temp_p99))
+  cat(sprintf("    Low ACE: %.2f, High ACE: %.2f\n", 
+              absolute_rate_low[p99_idx], absolute_rate_high[p99_idx]))
+  
+  
+  # ========== 7.4 Enhanced Visualization: Detailed Risk Curve Analysis ==========
+  cat("\n=== 7.4 Detailed Risk Curve Analysis ===\n")
+  
+  # Calculate peak risks
+  peak_risk_low <- absolute_rate_low[peak_idx_low]
+  peak_risk_high <- absolute_rate_high[peak_idx_high]
+  
+  cat("\nPeak risks (relative values):\n")
+  cat(sprintf("  Low ACE group: %.4f\n", peak_risk_low))
+  cat(sprintf("  High ACE group: %.4f\n", peak_risk_high))
+  cat(sprintf("  High ACE reduces peak risk by: %.2f%%\n", (1 - peak_risk_high/peak_risk_low)*100))
+  
+  
+  # === Figure 1: Main Risk Curve Comparison (ggplot2 version) ===
+  cat("\nGenerating Figure 1: Main Risk Curve Comparison\n")
+  
+  plot_data_main <- data.frame(
+    Temperature = rep(temp_seq, 2),
+    Risk = c(absolute_rate_low, absolute_rate_high),
+    Group = rep(c("Low ACE Areas", "High ACE Areas"), each = length(temp_seq))
+  )
+  
+  peak_points <- data.frame(
+    Temperature = c(peak_temp_low, peak_temp_high),
+    Risk = c(peak_risk_low, peak_risk_high),
+    Group = c("Low ACE Areas", "High ACE Areas")
+  )
+  
+  p1 <- ggplot(plot_data_main, aes(x = Temperature, y = Risk, color = Group)) +
+    geom_line(size = 1.3) +
+    geom_point(data = peak_points, size = 4, shape = 18) +
+    geom_vline(xintercept = c(peak_temp_low, peak_temp_high), 
+               linetype = "dashed", alpha = 0.4) +
+    geom_vline(xintercept = reference_temp, color = "gray20", linetype = "solid", linewidth = 1) +
+    annotate("text", x = peak_temp_low, y = max(plot_data_main$Risk) * 0.95,
+             label = sprintf("Low ACE Peak\n%.1f°C", peak_temp_low),
+             size = 3.5, hjust = -0.1) +
+    annotate("text", x = peak_temp_high, y = max(plot_data_main$Risk) * 0.85,
+             label = sprintf("High ACE Peak\n%.1f°C", peak_temp_high),
+             size = 3.5, hjust = 1.1) +
+    annotate("text", x = reference_temp, y = max(plot_data_main$Risk) * 0.75,
+             label = sprintf("Reference Temp\n%.0f°C", reference_temp),
+             size = 3.5, hjust = -0.1, color = "gray20") +
+    scale_color_manual(values = c("Low ACE Areas" = low_ace_color, 
+                                  "High ACE Areas" = high_ace_color)) +
+    scale_y_continuous(labels = comma) +
+    labs(
+      title = "High ACE Significantly Reduces Temperature-Incidence Risk Curve Sensitivity (Calibrated)",
+      subtitle = sprintf("Absolute incidence rates calibrated based on reference temperature %.0f°C", reference_temp),
+      x = "Mean Temperature (°C)",
+      y = y_label,
+      color = "ACE Level",
+      caption = "Diamond markers indicate peak risk temperatures; black solid line indicates reference temperature"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 15),
+      plot.subtitle = element_text(size = 11, color = "gray40"),
+      legend.position = "bottom",
+      panel.grid.minor = element_blank()
+    )
+  
+  ggsave(file.path(output_folder, "Temperature_Risk_Curves_Corrected.png"),
+         plot = p1, width = 12, height = 7, dpi = 300)
+  cat("Figure 1 saved\n")
+  
+  
+  # === Figure 2: Log-scale risk curves ===
+  cat("\nGenerating Figure 2: Log-scale Risk Curves\n")
+  
+  plot_data_log <- data.frame(
+    Temperature = rep(temp_seq, 2),
+    Log_Risk = c(log(absolute_rate_low), log(absolute_rate_high)),
+    Group = rep(c("Low ACE Areas", "High ACE Areas"), each = length(temp_seq))
+  )
+  
+  p2 <- ggplot(plot_data_log, aes(x = Temperature, y = Log_Risk, color = Group)) +
+    geom_line(size = 1.3) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black", alpha = 0.3) +
+    geom_vline(xintercept = c(peak_temp_low, peak_temp_high), 
+               linetype = "dashed", alpha = 0.4) +
+    geom_vline(xintercept = reference_temp, color = "gray20", linetype = "solid", linewidth = 1) +
+    scale_color_manual(values = c("Low ACE Areas" = low_ace_color, 
+                                  "High ACE Areas" = high_ace_color)) +
+    labs(
+      title = "Log-scale Risk Curves (Clearer Inverted-U Shape)",
+      subtitle = "High ACE group's curve is flatter = lower temperature sensitivity",
+      x = "Mean Temperature (°C)",
+      y = "Log Risk (log scale)",
+      color = "ACE Level"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 15),
+      legend.position = "bottom"
+    )
+  
+  ggsave(file.path(output_folder, "Temperature_Risk_Log_Scale_Corrected.png"),
+         plot = p2, width = 12, height = 7, dpi = 300)
+  cat("Figure 2 saved\n")
+  
+  
+  # === Figure 3: Temperature Sensitivity (Slope) Comparison ===
+  cat("\nGenerating Figure 3: Temperature Sensitivity Comparison\n")
+  
+  # Define slope functions
+  slope_low_ace <- function(temp) {
+    coefs["temp_low_ace"] + 2 * coefs["temp_sq_low_ace"] * temp
+  }
+  
+  slope_high_ace <- function(temp) {
+    coefs["temp_high_ace"] + 2 * coefs["temp_sq_high_ace"] * temp
+  }
+  
+  slope_data <- data.frame(
+    Temperature = rep(temp_seq, 2),
+    Slope = c(slope_low_ace(temp_seq), slope_high_ace(temp_seq)),
+    Group = rep(c("Low ACE Areas", "High ACE Areas"), each = length(temp_seq))
+  )
+  
+  p3 <- ggplot(slope_data, aes(x = Temperature, y = Slope, color = Group)) +
+    geom_line(size = 1.3) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+    geom_vline(xintercept = c(peak_temp_low, peak_temp_high), 
+               linetype = "dashed", alpha = 0.4) +
+    scale_color_manual(values = c("Low ACE Areas" = low_ace_color, 
+                                  "High ACE Areas" = high_ace_color)) +
+    annotate("rect", xmin = -Inf, xmax = min(peak_temp_low, peak_temp_high),
+             ymin = -Inf, ymax = Inf, alpha = 0.1, fill = "red") +
+    annotate("rect", xmin = max(peak_temp_low, peak_temp_high), xmax = Inf,
+             ymin = -Inf, ymax = Inf, alpha = 0.1, fill = "blue") +
+    annotate("text", x = min(temp_seq) + 5, y = max(slope_data$Slope) * 0.9,
+             label = "Rising Phase\nTemp↑ → Risk↑", size = 3.5, color = "darkred") +
+    annotate("text", x = max(temp_seq) - 5, y = min(slope_data$Slope) * 0.9,
+             label = "Declining Phase\nTemp↑ → Risk↓", size = 3.5, color = "darkblue") +
+    labs(
+      title = "Temperature Sensitivity Comparison (Slope = Rate of Change of Risk with Temperature)",
+      subtitle = "Smaller absolute value of slope = less sensitive to temperature changes",
+      x = "Mean Temperature (°C)",
+      y = "d(log Risk) / dT (Slope)",
+      color = "ACE Level",
+      caption = "Where slope=0 is the peak risk"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 15),
+      legend.position = "bottom"
+    )
+  
+  ggsave(file.path(output_folder, "Temperature_Sensitivity_Slopes_Corrected.png"),
+         plot = p3, width = 12, height = 7, dpi = 300)
+  cat("Figure 3 saved\n")
+  
+  
+  # === Figure 4: IRR Curve (High ACE vs Low ACE) - MODIFIED ===
+  cat("\nGenerating Figure 4: IRR Curve\n")
+  
+  irr_data <- data.frame(
+    Temperature = temp_seq,
+    IRR = absolute_rate_high / absolute_rate_low
+  )
+  
+  # REMOVED: min_irr_idx, optimal_temp, min_irr calculation
+  
+  p4 <- ggplot(irr_data, aes(x = Temperature, y = IRR)) +
+    geom_line(color = "#9B59B6", size = 1.3) +
+    geom_hline(yintercept = 1, linetype = "dashed", color = "black") +
+    geom_ribbon(aes(ymin = 1, ymax = IRR), 
+                alpha = 0.2, fill = "#27AE60") +
+    # REMOVED: geom_point for "strongest protection"
+    geom_vline(xintercept = reference_temp, color = "gray20", linetype = "solid", linewidth = 1) +
+    # REMOVED: annotate for "strongest protection"
+    scale_y_continuous(breaks = seq(0, 2, 0.2)) +
+    labs(
+      title = "Protective Effect of High ACE Varies with Temperature",
+      subtitle = "IRR = High ACE risk / Low ACE risk (< 1 indicates protection)",
+      x = "Mean Temperature (°C)",
+      y = "Incidence Rate Ratio (IRR)",
+      caption = sprintf("Reference temperature: %.0f°C", reference_temp) # MODIFIED: Removed strongest protection text
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold", size = 15),
+      legend.position = "none"
+    )
+  
+  ggsave(file.path(output_folder, "ACE_Protection_IRR_Corrected.png"),
+         plot = p4, width = 12, height = 7, dpi = 300)
+  cat("Figure 4 saved\n")
+  
+  
+  # ========== 7.5 Temperature Sensitivity Analysis ==========
+  cat("\n=== 7.5 Temperature Sensitivity Analysis ===\n")
+  
+  key_temps <- c(20, 25, 30, 35)
+  
+  cat("\nSlopes at key temperature points (log scale):\n")
+  cat("Temp  | Low ACE Slope | High ACE Slope | Slope Ratio | Sensitivity Change\n")
+  cat("------|---------------|----------------|-------------|-------------------\n")
+  
+  for(temp in key_temps) {
+    slope_low <- slope_low_ace(temp)
+    slope_high <- slope_high_ace(temp)
+    ratio <- abs(slope_high) / abs(slope_low)
+    
+    cat(sprintf("%4d°C| %13.4f | %14.4f | %11.2f | %+17.1f%%\n",
+                temp, slope_low, slope_high, ratio, (ratio - 1)*100))
+  }
+  
+  cat("\nInterpretation: Slope ratio < 1 indicates high ACE reduces temperature sensitivity\n")
+  
+  
+  # ========== 7.6 Marginal Effects Analysis ==========
+  cat("\n=== 7.6 Marginal Effects of Temperature Changes ===\n")
+  
+  calc_marginal_effect <- function(temp, group = "low") {
+    if(group == "low") {
+      risk_before <- absolute_rate_low[which.min(abs(temp_seq - temp))]
+      risk_after <- absolute_rate_low[which.min(abs(temp_seq - (temp + 1)))]
+    } else {
+      risk_before <- absolute_rate_high[which.min(abs(temp_seq - temp))]
+      risk_after <- absolute_rate_high[which.min(abs(temp_seq - (temp + 1)))]
+    }
+    pct_change <- (risk_after / risk_before - 1) * 100
+    return(pct_change)
+  }
+  
+  cat("\nPercentage change in risk for every 1°C increase in temperature:\n")
+  cat("Starting Temp | Low ACE Change | High ACE Change | Sensitivity Reduction\n")
+  cat("--------------|----------------|-----------------|----------------------\n")
+  
+  for(temp in c(20, 25, 30, 35)) {
+    change_low <- calc_marginal_effect(temp, "low")
+    change_high <- calc_marginal_effect(temp, "high")
+    sensitivity_reduction <- change_low - change_high
+    
+    cat(sprintf("     %2d°C    | %+13.2f%% | %+14.2f%% | %+19.2f%%\n",
+                temp, change_low, change_high, sensitivity_reduction))
+  }
+  
+  cat("\nInterpretation: Positive values indicate reduced sensitivity (high ACE buffers temperature impact)\n")
+  
+  
+  # ========== 7.7 Comprehensive Analysis Report ==========
+  cat("\n=== 7.7 Summary of Key Findings (Calibrated Version) ===\n")
+  
+  cat("\n[1. Curve Shape Differences]\n")
+  cat(sprintf("  • Low ACE group: Reaches risk peak at %.1f°C\n", peak_temp_low))
+  cat(sprintf("  • High ACE group: Reaches risk peak at %.1f°C (%.1f°C earlier)\n", 
+              peak_temp_high, peak_temp_low - peak_temp_high))
+  cat(sprintf("  • High ACE reduces peak risk by %.1f%%\n", 
+              (1 - peak_risk_high/peak_risk_low)*100))
+  
+  cat("\n[2. Temperature Sensitivity]\n")
+  avg_slope_low <- mean(abs(slope_low_ace(20:35)))
+  avg_slope_high <- mean(abs(slope_high_ace(20:35)))
+  cat(sprintf("  • Average slope for low ACE group: %.4f\n", avg_slope_low))
+  cat(sprintf("  • Average slope for high ACE group: %.4f\n", avg_slope_high))
+  cat(sprintf("  • Sensitivity reduction: %.1f%%\n", 
+              (1 - avg_slope_high/avg_slope_low)*100))
+  
+  # REMOVED: Section [3. Protective Effect] with "strongest protection" text
+  
+  cat("\n[3. Baseline Calibration Notes]\n")
+  cat(sprintf("  • Reference temperature: %.0f°C\n", reference_temp))
+  cat(sprintf("  • Incidence rate for low ACE group at reference temperature: %.2f cases/100,000 person-months\n", absolute_rate_low[ref_idx]))
+  cat(sprintf("  • Incidence rate for high ACE group at reference temperature: %.2f cases/100,000 person-months\n", absolute_rate_high[ref_idx]))
+  cat("  • Note: Y-axis values are calibrated to be comparable with simple temperature model\n")
+  
+  cat("\n[4. Conclusions]\n")
+  cat("  ★ High ACE effectively reduces temperature sensitivity of incidence!\n")
+  cat("  ★ Manifested as:\n")
+  cat("    1) Lower peak risk\n")
+  cat("    2) Earlier peak temperature (turns earlier)\n")
+  cat("    3) Reduced impact of temperature changes on risk\n")
+  cat("    4) Stronger protective effect in high temperature ranges\n")
+  cat("  ★ Y-axis values are now calibrated, consistent with simple temperature model!\n")
+  
+  cat("\n=== Absolute Risk Analysis Complete (Calibrated Version) ===\n")
+  
+} else {
+  cat("Warning: model4 unavailable, cannot perform interaction effects analysis\n")
+}

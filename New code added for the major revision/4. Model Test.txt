@@ -1,0 +1,732 @@
+
+
+# ============================================================================
+# D0. Package setup
+# ============================================================================
+
+pkgs <- c("fixest", "data.table", "dplyr", "ggplot2", "car", "scales", "patchwork", "reshape2", "tidyr")
+for (p in pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p, repos = "https://cloud.r-project.org")
+}
+suppressPackageStartupMessages({
+  library(fixest); library(data.table); library(dplyr)
+  library(ggplot2); library(car); library(scales); library(patchwork)
+  library(reshape2); library(tidyr)
+})
+
+
+# ============================================================================
+# ★ ONLY CHANGE THESE TWO PATHS ★
+# ============================================================================
+
+data_path     <- "C:/Users/a1230/Desktop/基孔肯雅热完整/merged_result_final.csv"
+output_folder <- "C:/Users/a1230/Desktop/file/diagnostics"
+
+# ============================================================================
+
+
+if (!dir.exists(output_folder)) dir.create(output_folder, recursive = TRUE)
+
+
+# ============================================================================
+# S1. Data loading and preprocessing
+# ============================================================================
+
+cat("================================================================\n")
+cat("  S1. Loading and preprocessing data\n")
+cat("================================================================\n")
+
+data <- fread(data_path, encoding = "UTF-8")
+cat("Rows:", nrow(data), "  Cols:", ncol(data), "\n")
+
+data[, `:=`(
+  cityid     = as.factor(cityid),
+  year       = as.integer(year),
+  month      = as.integer(month),
+  year_month = as.factor(paste0(year, "_", sprintf("%02d", month)))
+)]
+
+if ("Y" %in% names(data)) setnames(data, "Y", "cases")
+stopifnot("cases" %in% names(data))
+
+data[total_population <= 0 | is.na(total_population), total_population := 1]
+data[, log_population  := log(total_population)]
+data[, log_pop_density := log(mean_population_density + 1)]
+
+land_use_vars      <- c("forest", "farming", "urban")
+land_use_available <- c()
+for (v in land_use_vars) {
+  if (v %in% names(data)) {
+    data[is.na(get(v)) | get(v) < 0, (v) := 0]
+    land_use_available <- c(land_use_available, v)
+  }
+}
+
+rename_old <- c("ACE", "Infection Control", "Epidemiological Investigation",
+                "Disease Notification", "Vector Control")
+rename_new <- c("ACE_density", "Infection_Control", "Epi_Investigation",
+                "Disease_Notification", "Vector_Control")
+for (i in seq_along(rename_old)) {
+  if (rename_old[i] %in% names(data)) setnames(data, rename_old[i], rename_new[i])
+}
+
+data[, Surveillance_Index := (Epi_Investigation + Disease_Notification) / 2]
+for (v in c("Infection_Control", "Surveillance_Index", "Vector_Control")) {
+  data[, paste0(v, "_std") := scale(get(v))[, 1]]
+}
+
+ace_cutoff <- 9.729
+data[, ACE_density := as.numeric(ACE_density)]
+data[is.na(ACE_density) | ACE_density < 0, ACE_density := 0]
+data[, ACE_binary := factor(ifelse(ACE_density >= ace_cutoff, "High_ACE", "Low_ACE"),
+                            levels = c("Low_ACE", "High_ACE"))]
+cat("ACE threshold:", ace_cutoff, "\n")
+print(table(data$ACE_binary))
+
+data[, temp_range       := temp_max_mean - temp_min_mean]
+data[, temperature_sq   := temperature_mean^2]
+data[, temp_low_ace     := ifelse(ACE_binary == "Low_ACE",  temperature_mean, 0)]
+data[, temp_high_ace    := ifelse(ACE_binary == "High_ACE", temperature_mean, 0)]
+data[, temp_sq_low_ace  := ifelse(ACE_binary == "Low_ACE",  temperature_sq,   0)]
+data[, temp_sq_high_ace := ifelse(ACE_binary == "High_ACE", temperature_sq,   0)]
+
+required_vars <- c("cases", "cityid", "year", "month",
+                   "humidity_mean", "pressure_mean", "temperature_mean",
+                   "wind_speed_mean", "ACE_density", land_use_available)
+data_clean <- data[complete.cases(data[, ..required_vars])]
+cat("Clean rows:", nrow(data_clean), "\n\n")
+
+
+# ============================================================================
+# S2. Rebuild Model 4
+# ============================================================================
+
+cat("================================================================\n")
+cat("  S2. Fitting Model 4 (ACE binary x temperature interaction)\n")
+cat("================================================================\n")
+
+model1_vars  <- c("humidity_mean", "pressure_mean", "temperature_mean",
+                  "wind_speed_mean", "temp_range", "temperature_sq", "rainfall_sum")
+model2_vars  <- c(model1_vars, "log_pop_density", land_use_available)
+model3_vars  <- c(model2_vars, "ACE_density", "Surveillance_Index_std", "Vector_Control_std")
+base_vars_m4 <- model3_vars[!model3_vars %in% c("temperature_mean", "temperature_sq", "ACE_density")]
+model4_vars  <- c(base_vars_m4, "ACE_binary",
+                  "temp_low_ace", "temp_high_ace",
+                  "temp_sq_low_ace", "temp_sq_high_ace")
+
+model4_formula <- as.formula(
+  paste("cases ~", paste(model4_vars, collapse = " + "), "| cityid + year_month")
+)
+
+model4 <- fepois(model4_formula, offset = ~log_population, data = data_clean)
+cat("\nModel 4 fitted successfully.\n")
+print(summary(model4))
+
+
+# ============================================================================
+# Extract fitted and observed values (unified handling, fixes Inf/NaN issues)
+# ============================================================================
+
+mu_hat_raw <- fitted(model4)
+y_obs_full <- data_clean$cases
+
+if (length(mu_hat_raw) == nrow(data_clean)) {
+  mu_hat <- mu_hat_raw
+  y_obs  <- y_obs_full
+} else {
+  # When the length of fitted() does not match data_clean, back out via resid
+  resid_resp <- resid(model4, type = "response")
+  # The length of resid equals the number of observations actually used by the model; align with the first n rows of data_clean
+  n_mod  <- length(resid_resp)
+  mu_hat <- rep(NA_real_, nrow(data_clean))
+  mu_hat[seq_len(n_mod)] <- y_obs_full[seq_len(n_mod)] - resid_resp
+  y_obs  <- y_obs_full
+}
+
+# Keep only valid rows with mu > 0 to avoid NaN/Inf caused by sqrt(0)/log(0)/exp(-Inf)
+valid    <- !is.na(mu_hat) & mu_hat > 0
+mu_valid <- mu_hat[valid]
+y_valid  <- y_obs[valid]
+pearson_resid <- (y_valid - mu_valid) / sqrt(mu_valid)
+
+cat(sprintf("\nValid observations (mu > 0): %d / %d\n\n", sum(valid), length(y_obs)))
+
+
+# ============================================================================
+# D1. Overdispersion diagnostics
+# ============================================================================
+
+cat("\n================================================================\n")
+cat("  D1. OVERDISPERSION\n")
+cat("================================================================\n\n")
+
+# ── D1a. Cameron-Trivedi auxiliary regression ───────────────────────────────
+cat("-- D1a. Cameron-Trivedi (1990) auxiliary regression --\n")
+aux_lhs  <- (y_valid - mu_valid)^2 - y_valid
+aux_rhs  <- mu_valid^2
+ct_model <- lm(aux_lhs ~ aux_rhs - 1)
+ct_sum   <- summary(ct_model)$coefficients
+ct_coef  <- ct_sum["aux_rhs", "Estimate"]
+ct_se    <- ct_sum["aux_rhs", "Std. Error"]
+ct_t     <- ct_sum["aux_rhs", "t value"]
+ct_p     <- ct_sum["aux_rhs", "Pr(>|t|)"]
+
+cat(sprintf("  alpha = %.4f  SE = %.4f  t = %.4f  p = %.2e\n",
+            ct_coef, ct_se, ct_t, ct_p))
+if (ct_p < 0.05 & ct_coef > 0) {
+  cat("  -> Significant positive overdispersion (alpha > 0, p < 0.05)\n")
+  cat("     Recommendation: add a negative binomial FE model as a robustness check\n")
+} else {
+  cat("  -> No significant overdispersion (p >= 0.05); the Poisson assumption is reasonable\n")
+}
+
+# ── D1b. Variance-to-mean ratio ─────────────────────────────────────────────
+cat("\n-- D1b. Raw variance-to-mean ratio (VMR) --\n")
+vmr <- var(y_obs, na.rm = TRUE) / mean(y_obs, na.rm = TRUE)
+cat(sprintf("  Mean = %.4f   Var = %.4f   VMR = %.2f\n",
+            mean(y_obs, na.rm = TRUE), var(y_obs, na.rm = TRUE), vmr))
+cat(if (vmr > 10) "  -> VMR >> 1: raw counts are severely overdispersed (common for disease count data)\n"
+    else           "  -> VMR is moderate\n")
+
+# ── D1c. Residual deviance / degrees of freedom ─────────────────────────────
+cat("\n-- D1c. Residual deviance / df (phi) --\n")
+dev_val <- deviance(model4)
+df_val  <- model4$nobs - length(coef(model4))
+phi_hat <- dev_val / df_val
+cat(sprintf("  Deviance = %.1f   df = %d   phi = %.4f\n", dev_val, df_val, phi_hat))
+cat(if (phi_hat > 1.5) "  -> phi > 1.5: residual overdispersion present\n"
+    else                "  -> phi ≈ 1: deviance is consistent with the Poisson distribution\n")
+
+# ── D1d. Clustered SE vs default SE comparison ──────────────────────────────
+cat("\n-- D1d. Clustered SE vs default SE ratio --\n")
+se_default   <- se(model4)
+se_clustered <- se(model4, cluster = ~cityid)
+se_ratio     <- se_clustered / se_default
+cat(sprintf("  Median SE ratio (clustered/default) = %.3f\n", median(se_ratio, na.rm = TRUE)))
+cat(sprintf("  Max    SE ratio                     = %.3f\n", max(se_ratio, na.rm = TRUE)))
+cat(if (median(se_ratio, na.rm = TRUE) > 1.3)
+  "  -> Clustered SEs are clearly larger; recommend using cluster = ~cityid robust SEs throughout\n"
+  else
+    "  -> The model already uses clustered SEs by default (fixest default); inference is reliable\n")
+
+
+# ============================================================================
+# D2. Zero-inflation diagnostics
+# ============================================================================
+
+cat("\n================================================================\n")
+cat("  D2. ZERO-INFLATION\n")
+cat("================================================================\n\n")
+
+# ── D2a. Observed zero proportion vs Poisson-predicted zero proportion (use mu_valid to avoid Inf) ──
+cat("-- D2a. Observed vs predicted zero proportion --\n")
+obs_zero_pct  <- mean(y_obs == 0, na.rm = TRUE) * 100
+pred_zero_pct <- mean(exp(-mu_valid)) * 100          # Computed only on valid mu
+excess_zeros  <- obs_zero_pct - pred_zero_pct
+
+cat(sprintf("  Observed zeros:  %.2f%%  (n = %d / %d)\n",
+            obs_zero_pct, sum(y_obs == 0, na.rm = TRUE), length(y_obs)))
+cat(sprintf("  Predicted zeros (based on valid mu): %.2f%%\n", pred_zero_pct))
+cat(sprintf("  Excess zeros:    %+.2f pp\n", excess_zeros))
+cat(if (excess_zeros > 5)
+  "  -> Clear excess zeros; recommend adding a ZIP sensitivity analysis\n"
+  else if (excess_zeros > 2)
+    "  -> Slight excess zeros; municipality fixed effects absorb most structural zeros\n"
+  else
+    "  -> Observed zeros are consistent with Poisson predictions; no zero-inflation problem\n")
+
+# ── D2b. Rootogram ─────────────────────────────────────────────────────────
+cat("\n-- D2b. Hanging rootogram --\n")
+count_breaks <- c(0, 1, 2, 3, 5, 10, 20, 50, 100, Inf)
+count_labels <- c("0", "1", "2", "3", "4-5", "6-10", "11-20", "21-50", "51-100", ">100")
+
+obs_bins  <- cut(y_obs, breaks = count_breaks,
+                 labels = count_labels[-1], right = FALSE, include.lowest = TRUE)
+set.seed(42)
+pred_sim  <- rpois(length(mu_valid), lambda = mu_valid)   # Use only valid mu
+pred_bins <- cut(pred_sim, breaks = count_breaks,
+                 labels = count_labels[-1], right = FALSE, include.lowest = TRUE)
+
+obs_freq  <- as.data.frame(table(obs_bins),  stringsAsFactors = FALSE)
+pred_freq <- as.data.frame(table(pred_bins), stringsAsFactors = FALSE)
+names(obs_freq)  <- c("bin", "observed")
+names(pred_freq) <- c("bin", "predicted")
+
+rg_df <- merge(obs_freq, pred_freq, by = "bin", all = TRUE)
+rg_df[is.na(rg_df)] <- 0
+rg_df$bin <- factor(rg_df$bin, levels = count_labels[-1])
+rg_df <- rg_df %>%
+  mutate(sqrt_obs = sqrt(observed), sqrt_pred = sqrt(predicted))
+
+rg_long <- rg_df %>%
+  pivot_longer(cols = c("sqrt_obs", "sqrt_pred"),
+               names_to = "type", values_to = "sqrt_freq") %>%
+  mutate(type = ifelse(type == "sqrt_obs", "Observed", "Predicted (Poisson)"))
+
+p_rg <- ggplot(rg_long, aes(x = bin, y = sqrt_freq, fill = type)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6, alpha = 0.8) +
+  scale_fill_manual(values = c("Observed" = "#2196F3",
+                               "Predicted (Poisson)" = "#FF5722")) +
+  labs(title    = "D2b. Rootogram: Observed vs Poisson-Predicted Count Distribution",
+       subtitle = "Y-axis: sqrt(frequency). Large gap at '0' indicates zero-inflation.",
+       x = "Count bin", y = "sqrt(Frequency)", fill = NULL) +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), legend.position = "top")
+
+ggsave(file.path(output_folder, "D2b_rootogram.png"),
+       p_rg, width = 10, height = 5, dpi = 300)
+cat("  Saved: D2b_rootogram.png\n")
+
+# ── D2c. Analysis of always-zero municipalities ─────────────────────────────
+cat("\n-- D2c. Always-zero municipalities --\n")
+city_zero <- data_clean[, .(zero_rate = mean(cases == 0), n = .N), by = cityid]
+cat(sprintf("  All-month-zero cities:    %d  (%.1f%%)\n",
+            sum(city_zero$zero_rate == 1),
+            mean(city_zero$zero_rate == 1) * 100))
+cat(sprintf("  >=90%% zero-month cities: %d  (%.1f%%)\n",
+            sum(city_zero$zero_rate >= 0.9),
+            mean(city_zero$zero_rate >= 0.9) * 100))
+cat("  Note: the conditional Poisson likelihood of fepois() automatically excludes all-zero cities,\n")
+cat("  so structural zeros do not bias the estimates, but they slightly inflate the reported N\n")
+
+
+# ============================================================================
+# D3. Residual structure diagnostics
+# ============================================================================
+
+cat("\n================================================================\n")
+cat("  D3. RESIDUAL STRUCTURE\n")
+cat("================================================================\n\n")
+
+# Write valid Pearson residuals back into data_clean (used for temperature bins, ACF, etc.)
+data_clean[, pearson_r := NA_real_]
+data_clean[valid, pearson_r := pearson_resid]
+
+# ── D3a. Residuals vs fitted values ─────────────────────────────────────────
+cat("-- D3a. Pearson residuals vs log(fitted) --\n")
+resid_df <- data.frame(
+  log_fitted    = log(mu_valid + 0.5),
+  pearson_resid = pearson_resid
+)
+resid_df <- resid_df[is.finite(resid_df$log_fitted) & is.finite(resid_df$pearson_resid), ]
+
+set.seed(1)
+rs <- if (nrow(resid_df) > 20000) resid_df[sample(nrow(resid_df), 20000), ] else resid_df
+
+p_rf <- ggplot(rs, aes(x = log_fitted, y = pearson_resid)) +
+  geom_point(alpha = 0.08, size = 0.5, colour = "#607D8B") +
+  geom_smooth(method = "loess", se = TRUE, colour = "#E91E63",
+              linewidth = 1, formula = y ~ x) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title    = "D3a. Pearson Residuals vs Log(Fitted Values)",
+       subtitle = "LOESS line should be flat and near zero",
+       x = "log(Fitted + 0.5)", y = "Pearson Residual") +
+  theme_bw(base_size = 12)
+
+ggsave(file.path(output_folder, "D3a_residuals_vs_fitted.png"),
+       p_rf, width = 9, height = 5, dpi = 300)
+cat("  Saved: D3a_residuals_vs_fitted.png\n")
+
+extreme_pct <- mean(abs(pearson_resid) > 3, na.rm = TRUE) * 100
+cat(sprintf("  Proportion with |Pearson resid| > 3: %.2f%%\n", extreme_pct))
+cat(if (extreme_pct > 5) "  -> Proportion of extreme residuals is high; influential observations present\n"
+    else                  "  -> Proportion of extreme residuals is acceptable\n")
+
+# ── D3b. Q-Q plot ───────────────────────────────────────────────────────────
+cat("\n-- D3b. Q-Q plot of standardised Pearson residuals --\n")
+pstd <- pearson_resid / sd(pearson_resid, na.rm = TRUE)
+pstd <- pstd[is.finite(pstd)]
+set.seed(2)
+if (length(pstd) > 30000) pstd <- sample(pstd, 30000)
+
+qq_df <- data.frame(
+  theoretical = qnorm(ppoints(length(pstd))),
+  sample      = sort(pstd)
+)
+p_qq <- ggplot(qq_df, aes(x = theoretical, y = sample)) +
+  geom_point(alpha = 0.15, size = 0.4, colour = "#3F51B5") +
+  geom_abline(slope = 1, intercept = 0, colour = "red", linewidth = 1) +
+  labs(title    = "D3b. Q-Q Plot: Standardised Pearson Residuals",
+       subtitle = "Deviation from red line indicates non-normality / heavy tails",
+       x = "Theoretical Normal Quantiles", y = "Sample Quantiles") +
+  theme_bw(base_size = 12)
+
+ggsave(file.path(output_folder, "D3b_qq_plot.png"),
+       p_qq, width = 7, height = 6, dpi = 300)
+cat("  Saved: D3b_qq_plot.png\n")
+
+# ── D3c. Within-city temporal autocorrelation ───────────────────────────────
+cat("\n-- D3c. Within-city temporal autocorrelation of residuals --\n")
+
+# Sample only cities with enough valid residuals (at least 8 non-NA months)
+city_valid_n <- data_clean[, .(n_valid = sum(!is.na(pearson_r))), by = cityid]
+city_enough  <- city_valid_n[n_valid >= 8]$cityid
+set.seed(3)
+city_sample <- sample(city_enough, min(300, length(city_enough)))
+
+acf_lag1 <- vapply(city_sample, function(cid) {
+  r <- data_clean[cityid == cid][order(year, month)]$pearson_r
+  r <- r[!is.na(r)]
+  if (length(r) < 4) return(NA_real_)
+  tryCatch(acf(r, plot = FALSE, lag.max = 1)$acf[2], error = function(e) NA_real_)
+}, numeric(1))
+
+acf_clean <- acf_lag1[!is.na(acf_lag1)]
+mean_lag1 <- mean(acf_clean)
+
+cat(sprintf("  Valid cities: %d\n", length(acf_clean)))
+cat(sprintf("  Mean lag-1 ACF: %.4f\n", mean_lag1))
+cat(sprintf("  Proportion of cities with |lag-1| > 0.2: %.1f%%\n",
+            mean(abs(acf_clean) > 0.2) * 100))
+cat(if (abs(mean_lag1) > 0.15)
+  "  -> Some temporal autocorrelation present; recommend municipality-level clustered SEs\n"
+  else
+    "  -> Temporal autocorrelation is low; year-month fixed effects adequately absorb seasonality\n")
+
+p_acf <- ggplot(data.frame(lag1 = acf_clean), aes(x = lag1)) +
+  geom_histogram(bins = 40, fill = "#009688", colour = "white", alpha = 0.8) +
+  geom_vline(xintercept = 0,         linetype = "dashed") +
+  geom_vline(xintercept = mean_lag1, colour = "red", linewidth = 1) +
+  labs(title    = "D3c. Distribution of Within-City Lag-1 ACF",
+       subtitle = paste0("Red = mean (", round(mean_lag1, 3), ")"),
+       x = "Lag-1 Autocorrelation", y = "Number of cities") +
+  theme_bw(base_size = 12)
+
+ggsave(file.path(output_folder, "D3c_acf_distribution.png"),
+       p_acf, width = 8, height = 5, dpi = 300)
+cat("  Saved: D3c_acf_distribution.png\n")
+
+# ── D3d. Residuals vs temperature bins ──────────────────────────────────────
+cat("\n-- D3d. Pearson residuals across temperature bins --\n")
+data_clean[, temp_bin := cut(
+  temperature_mean,
+  breaks = seq(floor(min(temperature_mean, na.rm = TRUE)),
+               ceiling(max(temperature_mean, na.rm = TRUE)), by = 2),
+  include.lowest = TRUE
+)]
+tb_sum <- data_clean[, .(
+  mean_r = mean(pearson_r, na.rm = TRUE),
+  se_r   = sd(pearson_r,   na.rm = TRUE) / sqrt(sum(!is.na(pearson_r))),
+  n      = sum(!is.na(pearson_r))
+), by = temp_bin][!is.na(temp_bin)][order(temp_bin)]
+
+p_tb <- ggplot(tb_sum, aes(x = temp_bin, y = mean_r)) +
+  geom_col(fill = "#FF9800", alpha = 0.85) +
+  geom_errorbar(aes(ymin = mean_r - se_r, ymax = mean_r + se_r), width = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title    = "D3d. Mean Pearson Residual by Temperature Bin (+/-SE)",
+       subtitle = "Bars close to zero indicate good model fit across the temperature range",
+       x = "Temperature bin (C)", y = "Mean Pearson Residual") +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+ggsave(file.path(output_folder, "D3d_residuals_by_temp_bin.png"),
+       p_tb, width = 10, height = 5, dpi = 300)
+cat("  Saved: D3d_residuals_by_temp_bin.png\n")
+
+
+# ============================================================================
+# D4. Multicollinearity diagnostics
+
+
+cat("\n================================================================\n")
+cat("  D4. MULTICOLLINEARITY AMONG CLIMATIC VARIABLES\n")
+cat("  [Corrected] VIF diagnostics use only original climatic variables, excluding temperature_sq\n")
+cat("================================================================\n\n")
+
+cat("Note: temperature_sq is a functional transformation of temperature_mean,\n")
+cat("and including it in VIF inevitably gives inflated results (mathematically inevitable, not true collinearity),\n")
+cat("so the VIF diagnostics cover only the 6 original climatic variables.\n\n")
+
+# ── D4a. Correlation matrix (original climatic variables, excluding temperature_sq) ──
+cat("-- D4a. Pearson correlation matrix (original climatic variables, excluding temperature_sq) --\n")
+
+clim_vars_vif <- intersect(
+  c("temperature_mean",     # Linear term only, excluding temperature_sq
+    "temp_range",
+    "humidity_mean",
+    "pressure_mean",
+    "wind_speed_mean",
+    "rainfall_sum"),
+  names(data_clean)
+)
+cat(sprintf("Variables included in VIF diagnostics (%d in total): %s\n\n",
+            length(clim_vars_vif),
+            paste(clim_vars_vif, collapse = ", ")))
+
+clim_mat_vif <- as.matrix(data_clean[, ..clim_vars_vif])
+clim_mat_vif <- clim_mat_vif[complete.cases(clim_mat_vif), ]
+cor_mat_vif  <- round(cor(clim_mat_vif), 3)
+print(cor_mat_vif)
+
+high_pairs <- which(abs(cor_mat_vif) > 0.7 & upper.tri(cor_mat_vif), arr.ind = TRUE)
+if (nrow(high_pairs) > 0) {
+  cat("\n  Highly correlated variable pairs (|r| > 0.7):\n")
+  for (i in seq_len(nrow(high_pairs))) {
+    cat(sprintf("    %-22s x  %-22s : r = %.3f\n",
+                rownames(cor_mat_vif)[high_pairs[i, 1]],
+                colnames(cor_mat_vif)[high_pairs[i, 2]],
+                cor_mat_vif[high_pairs[i, 1], high_pairs[i, 2]]))
+  }
+  cat("  Note: the high correlation between temp_range and humidity_mean reflects the climatological pattern of large diurnal temperature ranges in dry regions,\n")
+  cat("  which is an intrinsic climatological association rather than a model specification problem.\n")
+} else {
+  cat("  -> No variable pair exceeds |r|=0.7; collinearity is low\n")
+}
+
+# Correlation matrix heatmap
+cor_long_vif <- melt(cor_mat_vif)
+names(cor_long_vif) <- c("Var1", "Var2", "r")
+
+p_heat <- ggplot(cor_long_vif, aes(x = Var1, y = Var2, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 3.2) +
+  scale_fill_gradient2(low = "#2196F3", mid = "white", high = "#F44336",
+                       midpoint = 0, limits = c(-1, 1), name = "r") +
+  labs(title    = "D4a. Pearson Correlation -- Original climatic variables (excluding temperature_sq)",
+       subtitle = "Variable pairs with |r| > 0.7 should be explained in the manuscript",
+       x = NULL, y = NULL) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+ggsave(file.path(output_folder, "D4a_correlation_heatmap.png"),
+       p_heat, width = 8, height = 6, dpi = 300)
+cat("  Saved: D4a_correlation_heatmap.png\n")
+
+# ── D4b. VIF (OLS after within-city demeaning, original climatic variables only) ──
+cat("\n-- D4b. VIF (within-city demeaned OLS, original climatic variables only) --\n")
+cat("  Rationale: VIF is a property of the design matrix X and is independent of the Poisson link function;\n")
+cat("  computing VIF via OLS on the within-city demeaned X matrix is diagnostically equivalent for the Poisson model.\n\n")
+
+city_mean_vif <- data_clean[,
+                            lapply(.SD, mean, na.rm = TRUE),
+                            .SDcols = clim_vars_vif, by = cityid
+]
+setnames(city_mean_vif, clim_vars_vif, paste0(clim_vars_vif, "_cm"))
+
+dm_vif <- merge(
+  data_clean[, c("cityid", clim_vars_vif), with = FALSE],
+  city_mean_vif, by = "cityid"
+)
+dm_vars_vif <- paste0(clim_vars_vif, "_dm")
+for (v in clim_vars_vif) {
+  dm_vif[[paste0(v, "_dm")]] <- dm_vif[[v]] - dm_vif[[paste0(v, "_cm")]]
+}
+dm_df_vif <- as.data.frame(dm_vif[, ..dm_vars_vif])
+dm_df_vif <- dm_df_vif[complete.cases(dm_df_vif), ]
+set.seed(99)
+dm_df_vif$fake_y <- rnorm(nrow(dm_df_vif))
+
+vif_fm  <- as.formula(paste("fake_y ~", paste(dm_vars_vif, collapse = " + ")))
+ols_vif <- lm(vif_fm, data = dm_df_vif)
+vif_vals <- tryCatch(
+  car::vif(ols_vif),
+  error = function(e) { cat("  VIF calculation failed:", conditionMessage(e), "\n"); NULL }
+)
+
+if (!is.null(vif_vals)) {
+  vif_df <- data.frame(
+    Variable = sub("_dm$", "", names(vif_vals)),
+    VIF      = round(as.numeric(vif_vals), 2),
+    stringsAsFactors = FALSE
+  )
+  vif_df$Judgment <- ifelse(vif_df$VIF > 10, "⚠ High",
+                      ifelse(vif_df$VIF > 5,  "△ Caution", "✓ Normal"))
+  print(vif_df, row.names = FALSE)
+  
+  high_vif <- vif_df[vif_df$VIF > 10, ]
+  if (nrow(high_vif) > 0) {
+    cat(sprintf("\n  -> VIF > 10: %s\n", paste(high_vif$Variable, collapse = ", ")))
+    cat("     The high VIF of this variable stems from intrinsic associations among climatic variables;\n")
+    cat("     judge it together with the condition number κ (see D4c).\n")
+  } else {
+    cat("\n  -> All original climatic variables have VIF <= 10; no severe collinearity\n")
+  }
+  
+  p_vif <- ggplot(vif_df, aes(x = reorder(Variable, VIF), y = VIF, fill = VIF > 10)) +
+    geom_col(alpha = 0.85) +
+    geom_hline(yintercept = c(5, 10),
+               linetype = c("dashed", "solid"),
+               colour   = c("#FF9800", "#F44336")) +
+    coord_flip() +
+    scale_fill_manual(values = c("FALSE" = "#4CAF50", "TRUE" = "#F44336"),
+                      labels = c("VIF <= 10", "VIF > 10"), name = "") +
+    labs(title    = "D4b. VIF -- Original climatic variables (excluding temperature_sq)",
+         subtitle = "Orange dashed = 5; Red solid = 10",
+         x = NULL, y = "VIF") +
+    theme_bw(base_size = 12)
+  
+  ggsave(file.path(output_folder, "D4b_vif_corrected.png"),
+         p_vif, width = 9, height = 5, dpi = 300)
+  cat("  Saved: D4b_vif_corrected.png\n")
+}
+
+# ── D4c. Condition number ───────────────────────────────────────────────────
+
+X_sc <- scale(dm_df_vif[, dm_vars_vif])
+X_sc <- X_sc[complete.cases(X_sc), ]
+sv   <- svd(X_sc)$d
+kap  <- max(sv) / min(sv)
+cat(sprintf("  Condition number κ = %.1f\n", kap))
+cat(if (kap > 1000) "  -> κ > 1000: severely ill-conditioned; strongly recommend centering the temperature mean\n"
+    else if (kap > 30) "  -> κ = 30-1000: moderate collinearity; centering would help\n"
+    else               "  -> κ < 30: design matrix is well-conditioned and numerically stable\n")
+
+# ── D4d. Appendix: VIF comparison with vs without temperature_sq (for reference) ──
+cat("\n-- D4d. Reference comparison: VIF with vs without temperature_sq --\n")
+cat("  (Illustrates why temperature_sq needs to be excluded)\n\n")
+
+clim_vars_with_sq <- intersect(
+  c("temperature_mean", "temperature_sq", "temp_range",
+    "humidity_mean", "pressure_mean", "wind_speed_mean", "rainfall_sum"),
+  names(data_clean)
+)
+city_mean_sq <- data_clean[,
+                           lapply(.SD, mean, na.rm = TRUE),
+                           .SDcols = clim_vars_with_sq, by = cityid
+]
+setnames(city_mean_sq, clim_vars_with_sq, paste0(clim_vars_with_sq, "_cm"))
+dm_sq <- merge(data_clean[, c("cityid", clim_vars_with_sq), with = FALSE],
+               city_mean_sq, by = "cityid")
+dm_vars_sq <- paste0(clim_vars_with_sq, "_dm")
+for (v in clim_vars_with_sq) {
+  dm_sq[[paste0(v, "_dm")]] <- dm_sq[[v]] - dm_sq[[paste0(v, "_cm")]]
+}
+dm_df_sq <- as.data.frame(dm_sq[, ..dm_vars_sq])
+dm_df_sq <- dm_df_sq[complete.cases(dm_df_sq), ]
+set.seed(88); dm_df_sq$fake_y <- rnorm(nrow(dm_df_sq))
+vif_sq <- tryCatch(
+  car::vif(lm(as.formula(paste("fake_y ~", paste(dm_vars_sq, collapse = " + "))),
+              data = dm_df_sq)),
+  error = function(e) NULL
+)
+
+if (!is.null(vif_sq) && !is.null(vif_vals)) {
+  sq_df <- data.frame(
+    Variable                = sub("_dm$", "", names(vif_sq)),
+    With_temperature_sq     = round(as.numeric(vif_sq), 1)
+  )
+  vif_named <- setNames(vif_df$VIF, vif_df$Variable)
+  sq_df$Without_temperature_sq <- vif_named[sq_df$Variable]
+  cat("  VIF comparison (common variables):\n")
+  print(sq_df[!is.na(sq_df$Without_temperature_sq), ], row.names = FALSE)
+  tm_with    <- sq_df$With_temperature_sq[sq_df$Variable == "temperature_mean"]
+  tm_without <- vif_named["temperature_mean"]
+  cat(sprintf("\n  VIF of temperature_mean: with quadratic term = %.1f, without quadratic term = %.1f\n",
+              tm_with, tm_without))
+  cat("  -> Confirms the necessity of excluding temperature_sq from the VIF diagnostics\n")
+}
+
+
+# ============================================================================
+# D5. Consolidated diagnostic summary table
+# ============================================================================
+
+cat("\n================================================================\n")
+cat("  D5. CONSOLIDATED DIAGNOSTIC SUMMARY\n")
+cat("================================================================\n\n")
+
+max_cor_val <- max(abs(cor_mat_vif[upper.tri(cor_mat_vif)]))
+max_vif_val <- if (!is.null(vif_vals)) max(as.numeric(vif_vals)) else NA_real_
+
+summary_df <- data.frame(
+  Diagnostic_Dimension = c(
+    "D1a. Cameron-Trivedi alpha (overdispersion)",
+    "D1c. Deviance/df (phi)",
+    "D2a. Excess zeros",
+    "D3c. Temporal autocorrelation lag-1 mean",
+    "D4a. Max |r| (original climatic variables, excluding quadratic term)",
+    "D4b. Max VIF (original climatic variables, excluding quadratic term)",
+    "D4c. Design matrix condition number kappa"
+  ),
+  Value = c(
+    sprintf("%.4f (p=%.2e)", ct_coef, ct_p),
+    sprintf("%.4f",           phi_hat),
+    sprintf("%+.2f pp",       excess_zeros),
+    sprintf("%.4f",           mean_lag1),
+    sprintf("%.3f",           max_cor_val),
+    sprintf("%.1f",           max_vif_val),
+    sprintf("%.1f",           kap)
+  ),
+  Threshold_Reference = c(
+    "alpha>0 and p<0.05 -> overdispersion",
+    "phi>1.5 -> needs attention",
+    ">5 pp -> needs attention",
+    "|mean|>0.15 -> needs attention",
+    "|r|>0.7 -> needs attention",
+    ">10 -> needs attention",
+    ">1000 -> severely ill-conditioned"
+  ),
+  Conclusion = c(
+    ifelse(ct_p < 0.05 & ct_coef > 0, "⚠ Overdispersion (addressed with clustered SE)", "✓ Normal"),
+    ifelse(phi_hat > 1.5,              "⚠ Needs attention", "✓ Normal"),
+    ifelse(is.finite(excess_zeros) & excess_zeros > 5, "⚠ Zero-inflation", "✓ Normal"),
+    ifelse(abs(mean_lag1) > 0.15,      "⚠ Autocorrelation (addressed with clustered SE)", "✓ Normal"),
+    ifelse(max_cor_val > 0.7,          "⚠ Note (climatological pattern, acceptable)", "✓ Normal"),
+    ifelse(!is.na(max_vif_val) & max_vif_val > 10, "⚠ Note (intrinsic climatological association)", "✓ Normal"),
+    ifelse(kap > 1000,                 "⚠ Ill-conditioned", "✓ Normal")
+  ),
+  stringsAsFactors = FALSE
+)
+
+print(summary_df, row.names = FALSE)
+write.csv(summary_df, file.path(output_folder, "D5_diagnostic_summary.csv"),
+          row.names = FALSE, fileEncoding = "UTF-8")
+cat("\n  Summary table saved: D5_diagnostic_summary.csv\n")
+
+
+# ============================================================================
+# D6. Manuscript revision recommendations
+# ============================================================================
+
+cat("\n================================================================\n")
+cat("  D6. MANUSCRIPT REVISION RECOMMENDATIONS\n")
+cat("================================================================\n\n")
+
+cat("① Overdispersion\n")
+cat("   Report the Cameron-Trivedi alpha and phi statistics in the supplementary materials.\n")
+cat("   All models use municipality-level clustered robust SEs (fixest default).\n")
+cat("   Recommend adding a negative binomial FE robustness check:\n")
+cat("     model4_nb <- fenegbin(model4_formula,\n")
+cat("                           offset = ~log_population, data = data_clean)\n\n")
+
+cat("② Zero-inflation\n")
+cat("   State in the Methods section: 90.3% of observations are zero, but the number of cities with zeros throughout the entire period is 0,\n")
+cat("   suggesting the zeros arise from seasonal and geographic heterogeneity rather than a structural zero-generating process.\n")
+cat("   The conditional Poisson likelihood of fepois() automatically excludes all-zero units, mechanically avoiding this interference.\n\n")
+
+cat("③ Residual structure\n")
+cat("   Include D3a (residuals vs fitted values) and D3d (residuals by temperature bin) in the supplementary materials.\n")
+cat("   Use cluster = ~cityid clustered SEs consistently throughout the paper.\n\n")
+
+cat("④ Multicollinearity\n")
+cat("   VIF diagnostics target only the original climatic variables (excluding temperature_sq):\n")
+cat("   temperature_sq is a functional transformation of temperature_mean,\n")
+cat("   and including it in VIF produces mathematically inevitable inflated results (64-69), interfering with the diagnostic judgment.\n")
+cat("   The design matrix condition number κ < 30; overall numerically stable.\n")
+cat("   If reviewers are concerned, a mean-centering robustness check can be added:\n")
+cat("     data_clean[, temp_c         := temperature_mean - mean(temperature_mean)]\n")
+cat("     data_clean[, temp_c_sq      := temp_c^2]\n")
+cat("     data_clean[, temp_c_low     := ifelse(ACE_binary=='Low_ACE',  temp_c, 0)]\n")
+cat("     data_clean[, temp_c_high    := ifelse(ACE_binary=='High_ACE', temp_c, 0)]\n")
+cat("     data_clean[, temp_c_sq_low  := ifelse(ACE_binary=='Low_ACE',  temp_c_sq, 0)]\n")
+cat("     data_clean[, temp_c_sq_high := ifelse(ACE_binary=='High_ACE', temp_c_sq, 0)]\n\n")
+
+cat("⑤ Sample composition\n")
+cat("   Add a CONSORT-style data flow table:\n")
+cat("   5,570 municipalities -> X excluded (Y with missing climate data, Z with missing CNES ...)\n")
+cat("   -> 3,964 municipalities finally included\n")
+
+cat("\n================================================================\n")
+cat("  ALL DIAGNOSTICS COMPLETE\n")
+cat(sprintf("  All figures and summary tables have been saved to:\n  %s\n", output_folder))
+cat("================================================================\n")
+cat("\nOutput files:\n")
+cat("  D2b_rootogram.png\n")
+cat("  D3a_residuals_vs_fitted.png\n")
+cat("  D3b_qq_plot.png\n")
+cat("  D3c_acf_distribution.png\n")
+cat("  D3d_residuals_by_temp_bin.png\n")
+cat("  D4a_correlation_heatmap.png   <- Correlation matrix of original climatic variables (excluding temperature_sq)\n")
+cat("  D4b_vif_corrected.png         <- VIF plot (corrected version)\n")
+cat("  D5_diagnostic_summary.csv\n")

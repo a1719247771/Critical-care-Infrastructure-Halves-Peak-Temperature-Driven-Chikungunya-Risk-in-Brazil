@@ -1,0 +1,344 @@
+
+library(data.table)
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(writexl)
+library(scales)
+
+cat("========== DVI external validation analysis (final version) ==========\n")
+cat("Validation period: July 2025 - June 2026\n\n")
+
+# ============================================================
+# Path configuration
+# ============================================================
+dvi_path     <- "C:/Users/a1230/Desktop/ace_dual_vulnerability_analysis/ace_city_month_temperature_attribution_table_12bins.csv"
+newdata_path <- "C:/Users/a1230/Desktop/基孔肯雅热新增数据/newdata.csv"
+output_dir   <- "C:/Users/a1230/Desktop/dvi_external_validation"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ============================================================
+# Stage 1: Read data
+# ============================================================
+
+cat("======= Reading DVI classification data =======\n")
+dvi_data <- read_csv(dvi_path) %>% setDT()
+cat("DVI data rows:", nrow(dvi_data), ", number of cities:", length(unique(dvi_data$cityid)), "\n")
+
+cat("\n======= Reading new incidence data =======\n")
+new_data <- tryCatch({
+  read_csv(newdata_path, locale = locale(encoding = "UTF-8"))
+}, error = function(e) {
+  read_csv(newdata_path, locale = locale(encoding = "GBK"))
+})
+setDT(new_data)
+
+setnames(new_data,
+         old = colnames(new_data),
+         new = c("cityid", "year", "month", "year_month_str",
+                 "new_cases", "total_population"))
+
+new_data[, cityid           := as.integer(cityid)]
+new_data[, year             := as.integer(year)]
+new_data[, month            := as.integer(month)]
+new_data[, new_cases        := as.integer(new_cases)]
+new_data[, total_population := as.numeric(total_population)]
+
+cat("New data rows:", nrow(new_data), "\n")
+cat("Cities covered (with case records):", length(unique(new_data$cityid)), "\n")
+
+# ============================================================
+# Stage 2: Build city-level DVI groups
+# ============================================================
+
+cat("\n======= Building city-level DVI summary indicators =======\n")
+
+city_dvi_summary <- dvi_data[, .(
+  mean_dvi         = mean(dual_vulnerability_index, na.rm = TRUE),
+  max_dvi          = max(dual_vulnerability_index,  na.rm = TRUE),
+  months_high_vuln = sum(vulnerability_level == "极高脆弱性",      na.rm = TRUE),
+  months_resilient = sum(vulnerability_level == "韧性良好(高ACE)", na.rm = TRUE),
+  ACE_status       = first(ACE_status),
+  mean_paf         = mean(PAF_percent_climate,   na.rm = TRUE)
+), by = cityid]
+
+# Divide into three groups based on tertiles of mean DVI
+dvi_q33 <- quantile(city_dvi_summary$mean_dvi, 0.33, na.rm = TRUE)
+dvi_q67 <- quantile(city_dvi_summary$mean_dvi, 0.67, na.rm = TRUE)
+
+city_dvi_summary[, vuln_group_3 := fcase(
+  mean_dvi <= dvi_q33, "Low vulnerability",
+  mean_dvi <= dvi_q67, "Medium vulnerability",
+  default              = "High vulnerability"
+)]
+city_dvi_summary[, vuln_group_3 := factor(vuln_group_3,
+                                          levels = c("Low vulnerability", "Medium vulnerability", "High vulnerability"))]
+
+cat("Low-vulnerability cities:", sum(city_dvi_summary$vuln_group_3 == "Low vulnerability"), "\n")
+cat("Medium-vulnerability cities:", sum(city_dvi_summary$vuln_group_3 == "Medium vulnerability"), "\n")
+cat("High-vulnerability cities:", sum(city_dvi_summary$vuln_group_3 == "High vulnerability"), "\n")
+
+# ============================================================
+# Stage 3: Calculate disease burden in the validation period
+# ============================================================
+
+cat("\n======= Calculating disease burden in the validation period =======\n")
+
+# Aggregate total validation-period cases by city
+new_burden <- new_data[, .(
+  total_new_cases = sum(new_cases, na.rm = TRUE),
+  population      = first(total_population)
+), by = cityid]
+
+new_burden[, incidence_rate := as.numeric(total_new_cases) / population * 100000]
+
+cat("Total cases in validation period:", sum(new_burden$total_new_cases, na.rm = TRUE), "\n")
+
+# ============================================================
+# Stage 4: Merge data
+# Note: the new data is complete national surveillance data for Brazil
+#       Cities absent from the new data = truly 0 cases in the validation period, so filling with 0 is reasonable
+# ============================================================
+
+cat("\n======= Merging data =======\n")
+
+validation_data <- merge(city_dvi_summary, new_burden, by = "cityid", all.x = TRUE)
+validation_data[is.na(total_new_cases), total_new_cases := 0L]
+validation_data[is.na(incidence_rate),  incidence_rate  := 0]
+validation_data[, total_new_cases := as.numeric(total_new_cases)]
+
+cat("Total cities after merging:", nrow(validation_data), "\n")
+cat("Cities with cases in validation period:", sum(validation_data$total_new_cases > 0), "\n")
+cat("Cities with 0 cases in validation period:", sum(validation_data$total_new_cases == 0), "\n")
+
+# ============================================================
+# Stage 5: Core statistical tests
+# Analytical framework: probability of outbreak (whether > 0 cases occurred)
+# ============================================================
+
+cat("\n======= Core statistical tests: probability of outbreak =======\n")
+
+# Create binary outcome variable: whether the city experienced an outbreak in the validation period
+validation_data[, had_outbreak := as.integer(total_new_cases > 0)]
+
+# Outbreak rate in the three groups
+outbreak_prob <- validation_data[, .(
+  n_cities          = .N,
+  n_outbreak_cities = sum(had_outbreak),
+  outbreak_rate_pct = round(mean(had_outbreak) * 100, 1)
+), by = vuln_group_3][order(vuln_group_3)]
+
+cat("\nOutbreak rate by group:\n")
+print(outbreak_prob)
+
+# Chi-square test (three groups)
+chi_outbreak <- chisq.test(table(validation_data$vuln_group_3,
+                                 validation_data$had_outbreak))
+cat("\nThree-group chi-square test: χ²=", round(chi_outbreak$statistic, 3),
+    ", df=", chi_outbreak$parameter,
+    ", p=", format.pval(chi_outbreak$p.value, digits = 3), "\n")
+
+# Calculate risk ratio (RR): high vulnerability vs low vulnerability
+high_n     <- outbreak_prob[vuln_group_3 == "High vulnerability", n_outbreak_cities]
+low_n      <- outbreak_prob[vuln_group_3 == "Low vulnerability", n_outbreak_cities]
+mid_n      <- outbreak_prob[vuln_group_3 == "Medium vulnerability", n_outbreak_cities]
+high_total <- outbreak_prob[vuln_group_3 == "High vulnerability", n_cities]
+low_total  <- outbreak_prob[vuln_group_3 == "Low vulnerability", n_cities]
+mid_total  <- outbreak_prob[vuln_group_3 == "Medium vulnerability", n_cities]
+
+rr_hl <- (high_n / high_total) / (low_n / low_total)
+rr_ml <- (mid_n  / mid_total)  / (low_n / low_total)
+
+cat("\nRisk Ratio:\n")
+cat("High vulnerability vs Low vulnerability: RR =", round(rr_hl, 3), "\n")
+cat("Medium vulnerability vs Low vulnerability: RR =", round(rr_ml, 3), "\n")
+
+# 95% confidence interval of RR (log method)
+# Standard error of log(RR) = sqrt(1/a - 1/n1 + 1/b - 1/n2)
+se_log_rr <- sqrt(1/high_n - 1/high_total + 1/low_n - 1/low_total)
+rr_ci_low  <- exp(log(rr_hl) - 1.96 * se_log_rr)
+rr_ci_high <- exp(log(rr_hl) + 1.96 * se_log_rr)
+cat("High vulnerability vs Low vulnerability RR 95%CI: [",
+    round(rr_ci_low, 2), ",", round(rr_ci_high, 2), "]\n")
+
+# High vs Low pairwise chi-square test
+tab_hl <- matrix(
+  c(high_n, high_total - high_n,
+    low_n,  low_total  - low_n),
+  nrow = 2, byrow = TRUE,
+  dimnames = list(c("High vulnerability", "Low vulnerability"), c("With cases", "No cases"))
+)
+chi_hl <- chisq.test(tab_hl)
+cat("High vs Low chi-square test: χ²=", round(chi_hl$statistic, 3),
+    ", p=", format.pval(chi_hl$p.value, digits = 3), "\n")
+
+# High vs Medium pairwise chi-square test
+tab_hm <- matrix(
+  c(high_n, high_total - high_n,
+    mid_n,  mid_total  - mid_n),
+  nrow = 2, byrow = TRUE
+)
+chi_hm <- chisq.test(tab_hm)
+cat("High vs Medium chi-square test: χ²=", round(chi_hm$statistic, 3),
+    ", p=", format.pval(chi_hm$p.value, digits = 3), "\n")
+
+# Medium vs Low pairwise chi-square test
+tab_ml <- matrix(
+  c(mid_n, mid_total - mid_n,
+    low_n, low_total - low_n),
+  nrow = 2, byrow = TRUE
+)
+chi_ml <- chisq.test(tab_ml)
+cat("Medium vs Low chi-square test: χ²=", round(chi_ml$statistic, 3),
+    ", p=", format.pval(chi_ml$p.value, digits = 3), "\n")
+
+# ============================================================
+# Stage 6: Visualization
+# ============================================================
+
+cat("\n======= Generating figures =======\n")
+
+theme_val <- theme_minimal(base_size = 13) +
+  theme(
+    plot.title      = element_text(size = 14, face = "bold", hjust = 0.5),
+    plot.subtitle   = element_text(size = 11, hjust = 0.5, color = "grey40"),
+    axis.title      = element_text(size = 12),
+    axis.text       = element_text(size = 11),
+    legend.position = "none",
+    panel.grid.minor = element_blank(),
+    plot.background  = element_rect(fill = "white", color = NA),
+    plot.margin      = margin(14, 14, 14, 14)
+  )
+
+vuln_colors <- c("Low vulnerability" = "#3498db", "Medium vulnerability" = "#f39c12", "High vulnerability" = "#e74c3c")
+
+# Figure 1: bar chart of outbreak rate (core figure)
+plot_data <- data.frame(
+  Group        = factor(c("Low vulnerability", "Medium vulnerability", "High vulnerability"),
+                        levels = c("Low vulnerability", "Medium vulnerability", "High vulnerability")),
+  Outbreak_rate = c(low_n/low_total, mid_n/mid_total, high_n/high_total) * 100,
+  n_cities      = c(low_total, mid_total, high_total)
+)
+
+p_main <- ggplot(plot_data, aes(x = Group, y = Outbreak_rate, fill = Group)) +
+  geom_col(width = 0.55, alpha = 0.88) +
+  geom_text(aes(label = paste0(round(Outbreak_rate, 1), "%\n(n=", n_cities, ")")),
+            vjust = -0.4, size = 4, fontface = "bold") +
+  geom_hline(yintercept = low_n/low_total * 100,
+             linetype = "dashed", color = "#3498db", linewidth = 0.8) +
+  scale_fill_manual(values = vuln_colors) +
+  scale_y_continuous(limits = c(0, 70),
+                     labels = function(x) paste0(x, "%"),
+                     expand = expansion(mult = c(0, 0.05))) +
+  annotate("text", x = 2.7, y = low_n/low_total * 100 + 2,
+           label = paste0("Low-vulnerability baseline ", round(low_n/low_total*100, 1), "%"),
+           color = "#3498db", size = 3.5) +
+  annotate("segment",
+           x = 1, xend = 3,
+           y = 64, yend = 64,
+           color = "grey30", linewidth = 0.6) +
+  annotate("text", x = 2, y = 66,
+           label = paste0("RR=", round(rr_hl, 2),
+                          " [", round(rr_ci_low, 2), "–", round(rr_ci_high, 2), "]",
+                          "  p<0.001"),
+           size = 3.8, color = "grey20") +
+  labs(
+    title    = "Outbreak rate by vulnerability group in the validation period (2025.7–2026.6)",
+    subtitle = paste0("χ²=", round(chi_outbreak$statistic, 1),
+                      ", p<0.001 | Probability of outbreak in high-vulnerability cities is ",
+                      round(rr_hl, 2), " times that of low-vulnerability cities"),
+    x = "Vulnerability group (based on original DVI classification, 2017–2024)",
+    y = "Outbreak rate in validation period (%)"
+  ) +
+  theme_val
+
+ggsave(file.path(output_dir, "fig_validation_outbreak_rate.png"),
+       p_main, width = 9, height = 6.5, dpi = 300)
+cat("✓ Core validation figure saved\n")
+
+# Figure 2: relationship between continuous DVI and outbreak occurrence (logistic regression fitted curve)
+p_logit <- ggplot(validation_data,
+                  aes(x = mean_dvi, y = had_outbreak, color = vuln_group_3)) +
+  geom_jitter(height = 0.03, alpha = 0.25, size = 0.8) +
+  geom_smooth(aes(group = 1), method = "glm",
+              method.args = list(family = "binomial"),
+              color = "#2c3e50", fill = "#bdc3c7",
+              linewidth = 1.2, se = TRUE, alpha = 0.2) +
+  scale_color_manual(values = vuln_colors, name = "Vulnerability group") +
+  scale_y_continuous(labels = scales::percent,
+                     breaks = c(0, 0.25, 0.5, 0.75, 1)) +
+  labs(
+    title    = "Continuous DVI and probability of outbreak in the validation period",
+    subtitle = "Logistic fitted curve (with 95% confidence interval)",
+    x = "Mean Dual Vulnerability Index (DVI, based on 2017–2024)",
+    y = "Probability of outbreak in validation period"
+  ) +
+  theme_val +
+  theme(legend.position = "right")
+
+ggsave(file.path(output_dir, "fig_validation_logit_curve.png"),
+       p_logit, width = 9, height = 6.5, dpi = 300)
+cat("✓ Logistic curve figure saved\n")
+
+# ============================================================
+# Stage 7: Output summary table
+# ============================================================
+
+cat("\n======= Outputting results summary table =======\n")
+
+summary_table <- data.frame(
+  Indicator = c(
+    "Total number of cities analysed",
+    "Total cases in validation period",
+    "Number of cities in low-vulnerability group",
+    "Number of low-vulnerability cities with outbreak",
+    "Outbreak rate in low-vulnerability group (%)",
+    "Number of cities in medium-vulnerability group",
+    "Number of medium-vulnerability cities with outbreak",
+    "Outbreak rate in medium-vulnerability group (%)",
+    "Number of cities in high-vulnerability group",
+    "Number of high-vulnerability cities with outbreak",
+    "Outbreak rate in high-vulnerability group (%)",
+    "High vs Low Risk Ratio",
+    "High vs Low RR 95%CI lower limit",
+    "High vs Low RR 95%CI upper limit",
+    "Three-group chi-square test χ²",
+    "Three-group chi-square test p-value",
+    "High vs Low chi-square test χ²",
+    "High vs Low chi-square test p-value",
+    "High vs Medium chi-square test χ²",
+    "High vs Medium chi-square test p-value",
+    "Medium vs Low chi-square test χ²",
+    "Medium vs Low chi-square test p-value"
+  ),
+  Value = c(
+    nrow(validation_data),
+    sum(validation_data$total_new_cases),
+    low_total,
+    low_n,
+    round(low_n/low_total*100, 1),
+    mid_total,
+    mid_n,
+    round(mid_n/mid_total*100, 1),
+    high_total,
+    high_n,
+    round(high_n/high_total*100, 1),
+    round(rr_hl, 3),
+    round(rr_ci_low,  3),
+    round(rr_ci_high, 3),
+    round(chi_outbreak$statistic, 3),
+    format.pval(chi_outbreak$p.value, digits = 3),
+    round(chi_hl$statistic, 3),
+    format.pval(chi_hl$p.value, digits = 3),
+    round(chi_hm$statistic, 3),
+    format.pval(chi_hm$p.value, digits = 3),
+    round(chi_ml$statistic, 3),
+    format.pval(chi_ml$p.value, digits = 3)
+  )
+)
+
+write_xlsx(
+  list("Validation_Summary" = summary_table),
+  path = file.path(output_dir, "dvi_validation_final_results.xlsx")
+)
+cat("✓ Excel summary table saved\n")
